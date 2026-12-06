@@ -27,8 +27,23 @@ MODEL_FAILURE_MESSAGES = {
     "service_unavailable": "Anthropic could not be reached or is busy. This is usually "
                            "temporary, so try again in a moment.",
     "unreadable_reply": "The model replied, but not in the form this app asked for.",
+    # Step 9a: a reply that stopped on refusal, and one cut off at max_tokens.
+    # Neither shows any of its text.
+    "model_refused": "The model declined to write this, so nothing it wrote is shown. "
+                     "Try again.",
+    "reply_cut_off": "The model's reply was cut off before it finished, so nothing it "
+                     "wrote is shown. Try again.",
 }
 KEY_LOOKS_COMPLETE = "Key looks complete. It is checked when you first run the model."
+
+
+class ModelCallFailed(RuntimeError):
+    """A model call that came to a failure code (src/model_call.py). Its text
+    is the code's one plain line; no model text goes with it."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(model_failure_message(code))
 
 
 def failure_code(exc):
@@ -37,6 +52,8 @@ def failure_code(exc):
     seen = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
+        if isinstance(exc, ModelCallFailed):
+            return exc.code
         if isinstance(exc, anthropic.AuthenticationError):
             return "key_rejected"
         if isinstance(exc, anthropic.PermissionDeniedError):

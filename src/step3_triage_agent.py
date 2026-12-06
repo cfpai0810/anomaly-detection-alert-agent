@@ -3,7 +3,8 @@
 # =============================================================================
 # Responsibilities:
 #   - build_prompt():        construct the triage prompt
-#   - call_claude():         send prompts, return the response
+#   - call_claude():         send prompts through src/model_call.py, the one
+#                            place that calls the model, and return its result
 #   - parse_triage_json():   extract structured triage data from the response
 #   - strip_json_block():    remove the JSON block so the narrative is clean
 #
@@ -20,10 +21,11 @@ import json
 import anthropic
 
 from config import (
-    ANTHROPIC_API_KEY, MODEL, MAX_TOKENS,
+    ANTHROPIC_API_KEY, MODEL, EFFORT,
     BENCHMARKS, BENCHMARK_MEANING, CURRENCY_CODE,
-    COST_INPUT_USD_PER_MTOK, COST_OUTPUT_USD_PER_MTOK,
 )
+from src.model_call import call_model, text_of
+from streamlit_app.lib.cost import estimate_cost
 
 
 def _default_client():
@@ -175,48 +177,32 @@ def strip_json_block(response_text):
 
 
 def call_claude(system_prompt, user_prompt, client=None):
-    """Send prompts to Claude and return the response plus token counts.
-    If no client is passed, the default client (from ANTHROPIC_API_KEY) is used."""
+    """Send the prompts to the model and return its result (Step 9a): the
+    CallResult of src/model_call.py, the one place that calls the model, with
+    the text, the token counts, the stop reason and the model that served it.
+    If no client is passed, the default client (from ANTHROPIC_API_KEY) is
+    used. A reply is read by its stop reason first: a refusal, a reply cut
+    off at the token limit, a reply with no text, or any API failure raises
+    ModelCallFailed (a RuntimeError) with the code's one plain line, and no
+    model text goes with it."""
     if client is None:
         client = _default_client()
-    print("\n[..] Calling Claude API ({})...".format(MODEL))
-    try:
-        response = client.messages.create(
-            model=MODEL, max_tokens=MAX_TOKENS,
-            system=system_prompt,
-            messages=[{"role": "user", "content": user_prompt}],
-        )
-    # Each wrap keeps the SDK error as its cause, so the web app can still
-    # map it to one plain message (streamlit_app/lib/errors.py).
-    except anthropic.AuthenticationError as exc:
-        raise RuntimeError("Authentication failed. Check ANTHROPIC_API_KEY in .env.") from exc
-    except anthropic.RateLimitError as exc:
-        raise RuntimeError("Rate limit reached. Wait 60 seconds and try again.") from exc
-    except anthropic.APIStatusError as exc:
-        raise RuntimeError("API error {}: {}".format(exc.status_code, exc.message)) from exc
-    except anthropic.APIConnectionError as exc:
-        raise RuntimeError("Cannot connect to Anthropic API. Check connection.") from exc
+    print("\n[..] Calling Claude API ({}, effort {})...".format(MODEL, EFFORT))
+    result = call_model(client, system=system_prompt, user=user_prompt)
+    text_of(result)             # the text, or ModelCallFailed with the code
 
-    if not response.content:
-        raise RuntimeError("Claude returned an empty response.")
+    if result.output_tokens < 150:
+        print("[WARN] Unusually short output ({} tokens).".format(result.output_tokens))
 
-    text          = response.content[0].text
-    input_tokens  = response.usage.input_tokens
-    output_tokens = response.usage.output_tokens
-    stop_reason   = response.stop_reason
-
-    if stop_reason == "max_tokens":
-        print("[WARN] Response truncated. Consider increasing MAX_TOKENS.")
-    if output_tokens < 150 and stop_reason != "max_tokens":
-        print("[WARN] Unusually short output ({} tokens).".format(output_tokens))
-
-    # The config rates are in US dollars, so the estimate is in US dollars.
-    cost_usd = (input_tokens * COST_INPUT_USD_PER_MTOK
-                + output_tokens * COST_OUTPUT_USD_PER_MTOK) / 1_000_000
+    # Costed in US dollars at the rates of the model that served the call
+    cost_usd = estimate_cost(result.input_tokens, result.output_tokens,
+                             model=result.costed_model)["usd"]
 
     print("[OK] Claude responded")
-    print("     Stop reason:   {}".format(stop_reason))
-    print("     Tokens:        {:,} in / {:,} out".format(input_tokens, output_tokens))
+    print("     Model:         {}".format(result.costed_model))
+    print("     Stop reason:   {}".format(result.stop_reason))
+    print("     Tokens:        {:,} in / {:,} out".format(
+        result.input_tokens, result.output_tokens))
     print("     Approx cost:   USD {:.4f}".format(cost_usd))
 
-    return text, input_tokens, output_tokens, stop_reason
+    return result
