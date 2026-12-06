@@ -1487,8 +1487,9 @@ from src.step3_triage_agent import call_claude
 
 APP_HOME = Path(__file__).resolve().parent.parent / "streamlit_app" / "Home.py"
 # The stand-in key (Step 9): never a key's own prefix. The key gate's format
-# check takes it for the tests in this file (_stand_in_key_accepted below);
-# test_step9.py tests the real check.
+# check takes it for the tests in this file (_stand_in_key_accepted below).
+# The real check is tested in test_step9.py's Test9dTheRealKeyCheck: the
+# prefix pinned by its parts, and the function itself, unpatched.
 TEST_KEY = "stand-in"
 
 

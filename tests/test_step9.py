@@ -571,6 +571,29 @@ class Test9dSuiteAndCI:
         assert "pip install -r requirements.txt -r requirements-dev.txt" in workflow
 
 
+class Test9dTheRealKeyCheck:
+    """The key gate's own format check, unpatched. The stand-in key never
+    starts with a real key's prefix, and the autouse fixtures let it through
+    key_gate only; here claude_client's function runs as the app runs it."""
+
+    def test_the_prefix_is_pinned_by_its_parts(self):
+        from streamlit_app.lib import claude_client
+        assert claude_client.KEY_PREFIX == "-".join(("sk", "ant", ""))
+
+    def test_the_real_check_accepts_a_whole_key_and_rejects_the_rest(self, monkeypatch):
+        # The prefix is a stand-in, so no test key starts with the real one;
+        # the function reads it at each call
+        from streamlit_app.lib import claude_client
+        monkeypatch.setattr(claude_client, "KEY_PREFIX", "stand-in-")
+        check = claude_client.looks_like_anthropic_key
+        assert check("stand-in-" + "x" * 90) is True
+        assert check("  stand-in-" + "x" * 90 + "  ") is True
+        # Too short with the right prefix (the length rule), the wrong
+        # prefix, and no key at all
+        for key in ("stand-in-x", "other-" + "x" * 90, "", None):
+            assert not check(key), key
+
+
 # =============================================================================
 # 9e: the docs
 # =============================================================================
