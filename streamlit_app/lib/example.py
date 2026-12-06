@@ -10,7 +10,8 @@
 # "the 143k"). Nothing else in the narrative was changed, and the triage
 # entries match docs/sample_anomalies.csv from the same run. The pattern
 # follows Project 1: deterministic parts recomputed, AI parts read from a
-# saved run.
+# saved run. Step 9: the figure check runs over the stored triage (its
+# text never changes), and the example keeps the model that wrote it.
 # =============================================================================
 
 import json
@@ -19,8 +20,9 @@ from pathlib import Path
 from config import (
     CLOSE_FILE, HISTORY_FILE,
     GLOBAL_THRESHOLD, ACCOUNT_THRESHOLDS,
-    MODIFIED_Z_CUTOFF, NEAR_ZERO,
+    MODIFIED_Z_CUTOFF, NEAR_ZERO, EXAMPLE_MODEL,
 )
+from src import figures
 from src.step1_data_loader import load_close, load_history
 from src.step2_detection_engine import detect_anomalies
 from streamlit_app.lib.triage_helpers import (
@@ -34,7 +36,8 @@ def load_example():
     """Load the keyless worked example.
 
     Returns a dict with flagged, fingerprint, narrative, triage,
-    matched, missing, tokens_in, tokens_out, and stop_reason.
+    matched, missing, tokens_in, tokens_out, stop_reason, model (the model
+    that wrote it) and figure_flags (the figure check's flags on it).
     """
     close_df = load_close(CLOSE_FILE)
     history = load_history(HISTORY_FILE)
@@ -62,4 +65,8 @@ def load_example():
         "tokens_in": captured["tokens_in"],
         "tokens_out": captured["tokens_out"],
         "stop_reason": captured["stop_reason"],
+        "model": EXAMPLE_MODEL,
+        "figure_flags": figures.check_triage(
+            captured["narrative"], captured["triage"],
+            figures.example_figures(close_df, history, len(flagged))),
     }

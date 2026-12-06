@@ -39,6 +39,8 @@ from streamlit_app.lib.cost import format_cost
 from streamlit_app.lib.errors import friendly_message
 from streamlit_app.lib.audit import record_run, get_runs, sign_run
 from streamlit_app.lib.example import load_example
+from streamlit_app.lib.figure_box import figure_box_html
+from src import figures, lineage
 from src.step1_data_loader import load_close, load_history
 from src.step2_detection_engine import detect_anomalies
 from src.step3_triage_agent import (
@@ -46,6 +48,7 @@ from src.step3_triage_agent import (
 )
 from src.step4_output_writer import (
     build_pdf_bytes, build_csv_bytes, file_sha256, format_money,
+    run_input_files, triage_text,
 )
 from src.signoff import (
     FINAL, SCOPE_NOTE, STALE_CAPTION, WORD_HELP, WORD_LABEL,
@@ -507,8 +510,10 @@ _SIGN_FOR_KEY = "cs_sign_for"
 _REFUSAL_KEY = "cs_signoff_refusal"
 
 _SIGN_MEANS = ("Signing says you have read the result against the figures "
-               "above. The figures come from Python. This version does not "
-               "check the numbers in the model's wording.")
+               "above. The figures come from Python. The figure check flags "
+               "numbers and direction words in the model's wording that the "
+               "figures do not support; it never blocks, and signing "
+               "acknowledges every flag listed below.")
 
 
 def _thresholds_key(eff_at, eff_gt, eff_zc, eff_nz):
@@ -558,10 +563,11 @@ def _keep_name():
     st.session_state[_NAME_KEPT_KEY] = st.session_state.get(_REVIEWER_KEY, "")
 
 
-def _sign_off(run, result, outstanding):
+def _sign_off(run, result, outstanding, links):
     """The Sign off button (on_click, as in Project 6). The rule decides; the
     page keeps the sign-off, the result it was signed for, and adds it to
-    the run's row in the session audit."""
+    the run's row in the session audit, with links (Step 9: every flag
+    acknowledged, the run's input files, the signed text's SHA-256)."""
     ss = st.session_state
     signed, refusal = sign_off(ss.get(_REVIEWER_KEY), ss.get(_SIGN_KEY),
                                already_signed=_SIGNED_OFF_KEY in ss)
@@ -570,7 +576,7 @@ def _sign_off(run, result, outstanding):
         return
     ss[_SIGNED_OFF_KEY] = signed
     ss[_SIGNED_FOR_KEY] = result
-    sign_run(run, signed, outstanding)
+    sign_run(run, signed, outstanding, links)
 
 
 def _download_pdf(signed, pdf, pdf_error, file_name):
@@ -589,11 +595,12 @@ def _download_pdf(signed, pdf, pdf_error, file_name):
 
 
 def _render_signoff(run, result, signed, stale, outstanding, *, pdf,
-                    pdf_error, pdf_name):
+                    pdf_error, pdf_name, flags, links):
     """The Sign-off section: DRAFT with the boxes and the button, or FINAL
     and read only, each with its PDF in Project 4's order. Stale (the
     thresholds on screen are not those the triage was run at) keeps the
-    button disabled."""
+    button disabled. Step 9: the DRAFT summary lists every flag the figure
+    check raised (flags), and a sign-off keeps links."""
     ss = st.session_state
     refusal = ss.pop(_REFUSAL_KEY, None)
 
@@ -618,12 +625,13 @@ def _render_signoff(run, result, signed, stale, outstanding, *, pdf,
                               in enumerate(outstanding, start=1)))
     else:
         st.markdown("Nothing is outstanding.")
+    st.markdown(figure_box_html(flags), unsafe_allow_html=True)
     if _NAME_KEPT_KEY in ss:
         ss[_REVIEWER_KEY] = ss[_NAME_KEPT_KEY]
     st.text_input("Reviewer name", key=_REVIEWER_KEY, on_change=_keep_name)
     st.text_input(WORD_LABEL, key=_SIGN_KEY, help=WORD_HELP)
     st.button("Sign off", key="cs_signoff", type="primary", on_click=_sign_off,
-              args=(run, result, outstanding), disabled=stale)
+              args=(run, result, outstanding, links), disabled=stale)
     if stale:
         st.caption(STALE_CAPTION)
     st.caption(SCOPE_NOTE)
@@ -686,11 +694,17 @@ with tab_live:
                 try:
                     system_prompt, user_prompt = build_prompt(
                         flagged, DEFAULT_ENTITY, CLOSE_PERIOD)
-                    text, tok_in, tok_out, stop_reason = call_claude(
-                        system_prompt, user_prompt, client=client)
+                    # The one model call (src/model_call.py, Step 9a); a
+                    # failure, a refusal, a reply cut off or one with no
+                    # text raises ModelCallFailed with one plain line
+                    reply = call_claude(system_prompt, user_prompt,
+                                        client=client)
                 except (RuntimeError, Exception) as exc:
                     st.error(friendly_message(exc))
                 else:
+                    text = reply.text
+                    tok_in, tok_out = reply.input_tokens, reply.output_tokens
+                    stop_reason = reply.stop_reason
                     narrative = strip_json_block(text)
                     triage_json = parse_triage_json(text)
                     if triage_json is None:
@@ -699,12 +713,23 @@ with tab_live:
                     else:
                         matched, missing_names = match_triage_to_flagged(
                             triage_json, flagged)
+                    # The figure check over the narrative and each triage
+                    # entry, against the figures of this scan (Step 9b),
+                    # and the input files the run read (Step 9c)
+                    input_files = run_input_files()
+                    figure_flags = figures.check_triage(
+                        narrative, triage_json, figures.build(
+                            close_df, history, account_thresholds=eff_at,
+                            global_threshold=eff_gt, z_cutoff=eff_zc,
+                            near_zero=eff_nz, n_flagged=len(flagged)))
                     record_run(
                         flagged,
                         (eff_at, eff_gt, eff_zc, eff_nz),
                         file_sha256(CLOSE_FILE),
                         file_sha256(HISTORY_FILE),
                         tok_in, tok_out, stop_reason,
+                        model=reply.costed_model, figure_flags=figure_flags,
+                        input_files=input_files,
                     )
                     # The run's number in the session audit list, and the
                     # thresholds it was run at, for the Sign-off section
@@ -716,6 +741,10 @@ with tab_live:
                         "tok_in": tok_in,
                         "tok_out": tok_out,
                         "stop_reason": stop_reason,
+                        "model": reply.costed_model,
+                        "figure_flags": figure_flags,
+                        "input_files": input_files,
+                        "signed_text": triage_text(narrative, triage_json),
                         "run": len(get_runs()),
                         "thresholds": _thresholds_key(
                             eff_at, eff_gt, eff_zc, eff_nz),
@@ -745,7 +774,11 @@ with tab_live:
             _render_triage_cards(state["matched"], state["missing"])
             if _actions:
                 _render_narrative(_actions)
-            st.caption(format_cost(state["tok_in"], state["tok_out"]))
+            st.markdown(figure_box_html(state["figure_flags"]),
+                        unsafe_allow_html=True)
+            # Costed at the rates of the model that served it (Step 9a)
+            st.caption(format_cost(state["tok_in"], state["tok_out"],
+                                   model=state["model"]))
 
             # The sign-off that stands for this result, decided before the
             # PDF is built. The triage on screen always matches the flags on
@@ -767,11 +800,14 @@ with tab_live:
                     state["narrative"], flagged, _dl_triage,
                     state["tok_in"], state["tok_out"],
                     effective_thresholds=(eff_at, eff_gt, eff_zc, eff_nz),
-                    status_line=pdf_status_line(_signed))
+                    status_line=pdf_status_line(_signed),
+                    model=state["model"], figure_flags=state["figure_flags"],
+                    input_files=state["input_files"])
             except Exception as exc:
                 _dl_pdf = None
                 _dl_pdf_error = friendly_message(exc)
-            _dl_csv = build_csv_bytes(flagged, _dl_triage)
+            _dl_csv = build_csv_bytes(flagged, _dl_triage,
+                                      state["input_files"])
             # The data stays a plain download; the review PDF is in Sign-off.
             st.download_button(
                 label="Download anomalies CSV",
@@ -780,10 +816,16 @@ with tab_live:
                 mime="text/csv",
             )
 
+            # Step 9: what a sign-off of this run links up
+            _links = lineage.signoff_links(
+                flags=figures.flag_records(state["figure_flags"]),
+                input_files_used=state["input_files"],
+                signed_text=state["signed_text"])
             _render_signoff(state["run"], _result, _signed, _stale,
                             outstanding_lines(flagged), pdf=_dl_pdf,
                             pdf_error=_dl_pdf_error,
-                            pdf_name="close_review_{}.pdf".format(_dl_ts))
+                            pdf_name="close_review_{}.pdf".format(_dl_ts),
+                            flags=state["figure_flags"], links=_links)
 
 with tab_example:
     if fingerprint == example["fingerprint"]:
@@ -802,7 +844,12 @@ with tab_example:
         _render_triage_cards(example["matched"], example["missing"])
         if _ex_actions:
             _render_narrative(_ex_actions)
-        st.caption(format_cost(example["tokens_in"], example["tokens_out"]))
+        # Step 9b: the stored text never changes; the check runs over it
+        st.markdown(figure_box_html(example["figure_flags"]),
+                    unsafe_allow_html=True)
+        # Costed at the rates of the model that wrote it (Step 9a)
+        st.caption(format_cost(example["tokens_in"], example["tokens_out"],
+                               model=example["model"]))
     elif n_flagged == 0:
         st.info(
             "No accounts flagged at the current thresholds. "
@@ -849,7 +896,8 @@ if audit_runs:
             st.caption("`{}`  `{}`".format(
                 record["close_hash"][:30] + "...",
                 record["history_hash"][:30] + "..."))
-            st.caption(format_cost(record["tokens_in"], record["tokens_out"]))
+            st.caption(format_cost(record["tokens_in"], record["tokens_out"],
+                                   model=record.get("model")))
             if record["requires_review"]:
                 st.caption("Requires human review: **yes**")
             if record.get("status") == FINAL:

@@ -5,7 +5,10 @@
 # be tested in the main test suite.  record_run() and get_runs() are thin
 # Streamlit wrappers that store the records in session_state. sign_run()
 # adds a reviewer's sign-off to its run's row: who, when, and the flagged
-# accounts shown at sign-off (SignOff.record from src/signoff.py).
+# accounts shown at sign-off (SignOff.record from src/signoff.py). Since
+# Step 9 a row also keeps the model that served the triage, its effort, the
+# input files with their SHA-256, and the figure check's flags; a sign-off
+# adds the flags acknowledged, the input files and the signed text's hash.
 # =============================================================================
 
 from datetime import datetime, timezone
@@ -16,15 +19,26 @@ AUDIT_KEY = "scan_audit"
 
 
 def build_audit_record(flagged, eff_thresholds, close_hash, history_hash,
-                       tok_in, tok_out, stop_reason):
-    """Build one audit record from the run's inputs and outputs."""
+                       tok_in, tok_out, stop_reason, *, model=None,
+                       figure_flags=None, input_files=None):
+    """Build one audit record from the run's inputs and outputs.
+
+    Step 9: model is the model that served the triage (None is config's
+    MODEL), and the cost is estimated at its rates; figure_flags, the
+    figure check's flags on the triage, go in as figure_check with
+    checks_sha256; input_files is {path: SHA-256} of the inputs the run
+    read (None hashes the two input files)."""
+    from config import EFFORT, MODEL
+    from src import figures
+    from src.step4_output_writer import run_input_files
+    model = model or MODEL
     at, gt, zc, nz = eff_thresholds
     requires_review = (
         len(flagged) > 0
         or stop_reason == "max_tokens"
         or (tok_out < 150 and stop_reason != "max_tokens")
     )
-    return {
+    record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "n_flagged": len(flagged),
         "flagged_accounts": [f["account"] for f in flagged],
@@ -36,36 +50,48 @@ def build_audit_record(flagged, eff_thresholds, close_hash, history_hash,
         },
         "close_hash": close_hash,
         "history_hash": history_hash,
+        "input_files": dict(input_files if input_files is not None
+                            else run_input_files()),
+        "model": model,
+        "effort": EFFORT,
         "tokens_in": tok_in,
         "tokens_out": tok_out,
-        "cost": estimate_cost(tok_in, tok_out),
+        "cost": estimate_cost(tok_in, tok_out, model=model),
         "requires_review": requires_review,
         "stop_reason": stop_reason,
     }
+    if figure_flags is not None:
+        record.update(figures.figure_check_record(figure_flags))
+    return record
 
 
 def record_run(flagged, eff_thresholds, close_hash, history_hash,
-               tok_in, tok_out, stop_reason):
-    """Record one triage run in the Streamlit session audit trail."""
+               tok_in, tok_out, stop_reason, **step9):
+    """Record one triage run in the Streamlit session audit trail. step9 is
+    build_audit_record's model, figure_flags and input_files."""
     import streamlit as st
     record = build_audit_record(
         flagged, eff_thresholds, close_hash, history_hash,
-        tok_in, tok_out, stop_reason)
+        tok_in, tok_out, stop_reason, **step9)
     if AUDIT_KEY not in st.session_state:
         st.session_state[AUDIT_KEY] = []
     st.session_state[AUDIT_KEY].insert(0, record)
     return record
 
 
-def sign_run(run, signed, acknowledged):
+def sign_run(run, signed, acknowledged, links=None):
     """Add a sign-off to the row of run number `run`, as the session audit
     list numbers its runs (the first run is 1). signed is the SignOff from
     src/signoff.py; acknowledged is the list of flagged accounts shown at
-    sign-off. A later sign-off of the same run replaces it."""
+    sign-off. links (Step 9, src/lineage.py's signoff_links) adds the
+    figure-check flags acknowledged, the input files and the SHA-256 of the
+    text signed. A later sign-off of the same run replaces it."""
     import streamlit as st
     runs = st.session_state[AUDIT_KEY]
     record = runs[len(runs) - run]
     record.update(signed.record(acknowledged))
+    if links:
+        record.update(links)
     return record
 
 

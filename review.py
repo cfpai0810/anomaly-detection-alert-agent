@@ -16,9 +16,8 @@ import sys
 import json
 from datetime import datetime, timezone
 
-import pandas as pd
-
 from config import AUDIT_LOG
+from src.step4_output_writer import read_anomalies_csv
 
 
 def _disposition_status(csv_file):
@@ -27,7 +26,8 @@ def _disposition_status(csv_file):
     if not csv_file:
         return None, None
     try:
-        df = pd.read_csv(csv_file)
+        # The table only: the input files follow it (Step 9c)
+        df = read_anomalies_csv(csv_file)
     except (FileNotFoundError, OSError):
         return None, None
     if "disposition" not in df.columns:
@@ -82,6 +82,15 @@ def mark_reviewed(reviewer):
     if total is not None:
         last["dispositions_filled"] = filled
         last["dispositions_total"]  = total
+    # Step 9: the sign-off links up. It keeps every figure-check flag the
+    # reviewer acknowledges, the run's input files with their hashes (in the
+    # line already), and the SHA-256 of the triage signed (the run's own
+    # triage_sha256). A line written before Step 9 has none of them, and
+    # keeps none.
+    if "figure_check" in last:
+        last["acknowledged_flags"] = list(last["figure_check"])
+    if "triage_sha256" in last:
+        last["signed_text_sha256"] = last["triage_sha256"]
     lines[-1] = json.dumps(last)
     AUDIT_LOG.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -90,6 +99,10 @@ def mark_reviewed(reviewer):
         print("Anomalies reviewed:")
         for a in last["flagged_accounts"]:
             print("  - {}".format(a))
+    if last.get("acknowledged_flags"):
+        print("Figures and words to check, acknowledged:")
+        for flag in last["acknowledged_flags"]:
+            print("  - {}".format(flag["reason"]))
 
 
 if __name__ == "__main__":

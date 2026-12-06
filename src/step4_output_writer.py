@@ -5,13 +5,14 @@
 #   - write_output():          write the triage narrative + audit record
 #   - write_pdf():             controller review pack (added Step 5)
 #   - export_anomalies_csv():  the disposition artefact (added Step 6)
+#   - Step 9: the figure check's flags after the triage and in a PDF section;
+#     the input files with their SHA-256 in the audit, the PDF and the CSV
 #
 # Knows about: file paths, audit logs, timestamps, PDF, CSV
 # Does NOT know about: Claude, detection maths
 # =============================================================================
 
 import json
-import hashlib
 import re
 from pathlib import Path
 import io
@@ -29,9 +30,10 @@ from reportlab.platypus      import (
 
 from config import (
     OUTPUT_DIR, AUDIT_LOG, CLOSE_FILE, HISTORY_FILE,
-    DEFAULT_ENTITY, CLOSE_PERIOD, MODEL, BENCHMARKS,
+    DEFAULT_ENTITY, CLOSE_PERIOD, MODEL, EFFORT, BENCHMARKS,
     CURRENCY_SYMBOL, CURRENCY_CODE,
 )
+from src import figures, hashing, lineage
 
 # ── Page geometry and palette (same system as Projects 1 and 2) ───────────────
 PAGE_W = A4[0] - 4 * cm
@@ -102,9 +104,63 @@ def _build_triage_lookup(triage_json):
 
 
 def file_sha256(path):
-    """SHA-256 hash of a file, returned as 'sha256:<hex>'."""
-    with open(path, "rb") as fh:
-        return "sha256:" + hashlib.sha256(fh.read()).hexdigest()
+    """The audit's older close_hash and history_hash form: 'sha256:' and the
+    SHA-256 of the file's raw bytes, from src/hashing.py, the one hash of an
+    input file (Step 9c)."""
+    return "sha256:" + hashing.file_sha256(path)
+
+
+def input_paths():
+    """The two input files every scan reads, in the order it reads them."""
+    return [CLOSE_FILE, HISTORY_FILE]
+
+
+def run_input_files():
+    """input_files for a run (Step 9c): each input file's path, as the audit
+    keys it, mapped to the SHA-256 of its raw bytes."""
+    return lineage.input_files(input_paths())
+
+
+def triage_text(narrative, triage_json):
+    """The text a sign-off signs (Step 9c): the narrative, then the triage
+    entries as JSON, as the model wrote them. Its SHA-256 is the audit
+    line's triage_sha256 and the sign-off record's signed_text_sha256."""
+    return "{}\n\n{}".format(narrative or "", json.dumps(
+        list(triage_json or []), indent=2, ensure_ascii=False))
+
+
+def box_text(figure_flags):
+    """The figure check's flags as the command line and the text file show
+    them, after the triage (Step 9b)."""
+    return "\n".join([figures.BOX_TITLE.upper()] + [
+        "  - " + line for line in figures.box_lines(figure_flags)])
+
+
+CSV_FOOTER_HEADER = "input_file,sha256"
+
+
+def csv_hash_footer(input_files=None):
+    """The CSV's input files (Step 9c): a blank line, then each input file
+    with its full SHA-256, after the table."""
+    files = input_files if input_files is not None else run_input_files()
+    return "\n{}\n".format(CSV_FOOTER_HEADER) + "".join(
+        "{},{}\n".format(path, sha) for path, sha in files.items())
+
+
+def read_anomalies_csv(source):
+    """The anomalies table of a CSV this module wrote (a path or its bytes),
+    without the input files after it: what review.py counts."""
+    import pandas as pd
+    if isinstance(source, (bytes, bytearray)):
+        text = bytes(source).decode("utf-8")
+    else:
+        text = Path(source).read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if line.strip().rstrip(",") == CSV_FOOTER_HEADER:
+            lines = lines[:i]
+            break
+    return pd.read_csv(io.StringIO("".join(lines))).dropna(how="all")
 
 
 def pdf_text(value):
@@ -132,11 +188,20 @@ def clean_markdown(text):
     return text.strip()
 
 
-def write_output(triage, flagged, flags, tok_in, tok_out, stop_reason):
+def write_output(triage, flagged, flags, tok_in, tok_out, stop_reason, *,
+                 model=MODEL, figure_flags=None, input_files=None,
+                 triage_json=None):
     """
     Write the triage narrative to a timestamped text file and append one
     JSONL audit record. Two SHA256 hashes (close + history) mean it is
     always possible to tell which input changed between runs.
+
+    Step 9: model is the model that served the call. figure_flags, the
+    figure check's flags on the triage, follow the narrative in the text
+    file and go in the audit line as figure_check with checks_sha256.
+    input_files ({path: SHA-256}; None hashes the two input files) and the
+    triage's own SHA-256 (triage_sha256, of the narrative and triage_json)
+    go in the audit line too.
     """
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     now     = datetime.now(timezone.utc)
@@ -156,9 +221,14 @@ def write_output(triage, flagged, flags, tok_in, tok_out, stop_reason):
         "{sep}\n\n"
     ).format(
         sep="=" * 64, ts=ts_log, entity=DEFAULT_ENTITY, period=CLOSE_PERIOD,
-        n=len(flagged), model=MODEL, ti=tok_in, to=tok_out,
+        n=len(flagged), model=model, ti=tok_in, to=tok_out,
     )
-    out_path.write_text(header + triage, encoding="utf-8")
+    body = header + triage
+    if figure_flags is not None:
+        body += "\n\n" + box_text(figure_flags) + "\n"
+    out_path.write_text(body, encoding="utf-8")
+    if input_files is None:
+        input_files = run_input_files()
 
     close_hash = file_sha256(CLOSE_FILE)
     history_hash = file_sha256(HISTORY_FILE)
@@ -182,7 +252,10 @@ def write_output(triage, flagged, flags, tok_in, tok_out, stop_reason):
         "output_file":      str(out_path),
         "pdf_file":         None,
         "csv_file":         None,
-        "model":            MODEL,
+        "model":            model,
+        "effort":           EFFORT,
+        "input_files":      dict(input_files),
+        "triage_sha256":    lineage.text_sha256(triage_text(triage, triage_json)),
         "input_tokens":     tok_in,
         "output_tokens":    tok_out,
         "stop_reason":      stop_reason,
@@ -190,6 +263,8 @@ def write_output(triage, flagged, flags, tok_in, tok_out, stop_reason):
         "human_reviewed":   False,
         "requires_review":  requires_review,
     }
+    if figure_flags is not None:
+        audit.update(figures.figure_check_record(figure_flags))
     with open(AUDIT_LOG, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(audit) + "\n")
 
@@ -561,12 +636,18 @@ def _triage_narrative_section(triage_json, summary):
 
 
 def _build_pdf_story(triage_narrative, flagged, triage_json, tok_in, tok_out,
-                     effective_thresholds=None, status_line=None):
+                     effective_thresholds=None, status_line=None, *,
+                     model=MODEL, figure_flags=None, input_files=None):
     """Assemble the list of ReportLab flowables for the review PDF.
 
     status_line is the web page's sign-off status (pdf_status_line in
     src/signoff.py), printed under the cover block. None, the default,
-    prints nothing, so the CLI's PDF stays as it was."""
+    prints nothing, so the CLI's PDF stays as it was.
+
+    Step 9: model is the model that served the triage, in the footer. The
+    figure check's flags (figure_flags) print in a short section after the
+    AI triage, and the input files print with the first 12 characters of
+    each SHA-256 (input_files; None hashes the two input files)."""
     now    = datetime.now(timezone.utc)
     ts_log = now.isoformat()
 
@@ -597,6 +678,15 @@ def _build_pdf_story(triage_narrative, flagged, triage_json, tok_in, tok_out,
         story.append(Paragraph("<b>Summary.</b> " + clean_markdown(summary), S_BODY))
     story.append(Spacer(1, 0.25 * cm))
 
+    # The figure check on the triage (Step 9b)
+    if figure_flags is not None:
+        story.append(_section_header(figures.BOX_TITLE.upper()))
+        story.append(Spacer(1, 0.2 * cm))
+        for line in figures.box_lines(figure_flags):
+            story.append(Paragraph(pdf_text(line), S_BODY))
+            story.append(Spacer(1, 0.1 * cm))
+        story.append(Spacer(1, 0.25 * cm))
+
     story.append(_section_header("VARIANCE DETAIL BY ACCOUNT"))
     story.append(Spacer(1, 0.25 * cm))
     for f in ordered:
@@ -608,12 +698,22 @@ def _build_pdf_story(triage_narrative, flagged, triage_json, tok_in, tok_out,
         story.append(element)
     story.append(Spacer(1, 0.4 * cm))
 
+    # The input files, each with the first 12 characters of its SHA-256
+    # (Step 9c); the audit line and the CSV carry them in full
+    story.append(_section_header("INPUT FILES"))
+    story.append(Spacer(1, 0.2 * cm))
+    for path, sha in (input_files if input_files is not None
+                      else run_input_files()).items():
+        story.append(Paragraph("{}  SHA-256 {}".format(
+            pdf_text(path), lineage.short(sha)), S_BODY))
+    story.append(Spacer(1, 0.4 * cm))
+
     story.append(HRFlowable(width="100%", thickness=0.5, color=RULE_COLOR))
     story.append(Spacer(1, 0.15 * cm))
     story.append(Paragraph(
         "AI Anomaly Detection and Alert Agent  ·  {}  ·  {}  ·  "
         "Detection is deterministic; triage is an AI hypothesis for human review.".format(
-            MODEL, ts_log[:10]),
+            pdf_text(model), ts_log[:10]),
         S_META))
 
     return story
@@ -629,9 +729,11 @@ def _build_pdf_doc(target):
     )
 
 
-def write_pdf(triage_narrative, flagged, triage_json, tok_in, tok_out):
+def write_pdf(triage_narrative, flagged, triage_json, tok_in, tok_out, *,
+              model=MODEL, figure_flags=None, input_files=None):
     """
-    Build the controller review pack and write it to OUTPUT_DIR.
+    Build the controller review pack and write it to OUTPUT_DIR. Step 9:
+    model, figure_flags and input_files as in _build_pdf_story.
     """
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     now      = datetime.now(timezone.utc)
@@ -639,7 +741,8 @@ def write_pdf(triage_narrative, flagged, triage_json, tok_in, tok_out):
     pdf_path = OUTPUT_DIR / "close_review_{}.pdf".format(ts_file)
 
     story = _build_pdf_story(triage_narrative, flagged, triage_json,
-                             tok_in, tok_out)
+                             tok_in, tok_out, model=model,
+                             figure_flags=figure_flags, input_files=input_files)
     doc = _build_pdf_doc(str(pdf_path))
     doc.build(story)
     update_audit_pdf(pdf_path)
@@ -651,13 +754,16 @@ def write_pdf(triage_narrative, flagged, triage_json, tok_in, tok_out):
 
 
 def build_pdf_bytes(triage_narrative, flagged, triage_json, tok_in, tok_out,
-                    effective_thresholds=None, status_line=None):
+                    effective_thresholds=None, status_line=None, *,
+                    model=MODEL, figure_flags=None, input_files=None):
     """Build the review PDF in memory and return the bytes. The web page
     passes its sign-off status_line (DRAFT or FINAL); without one the PDF
-    has no status line, as the CLI's."""
+    has no status line, as the CLI's. Step 9: model, figure_flags and
+    input_files as in _build_pdf_story."""
     story = _build_pdf_story(triage_narrative, flagged, triage_json,
                              tok_in, tok_out, effective_thresholds,
-                             status_line)
+                             status_line, model=model,
+                             figure_flags=figure_flags, input_files=input_files)
     buf = io.BytesIO()
     doc = _build_pdf_doc(buf)
     doc.build(story)
@@ -713,32 +819,37 @@ def _build_csv_rows(flagged, triage_json):
     return rows
 
 
-def export_anomalies_csv(flagged, triage_json):
+def export_anomalies_csv(flagged, triage_json, input_files=None):
     """
     Export the anomaly list with a disposition column: the governance
-    artefact the controller works from.
+    artefact the controller works from. Step 9c: the same bytes as
+    build_csv_bytes, so the input files follow the table.
     """
-    import pandas as pd
-
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     now      = datetime.now(timezone.utc)
     ts_file  = now.strftime("%Y-%m-%d_%H-%M-%S")
     csv_path = OUTPUT_DIR / "anomalies_{}.csv".format(ts_file)
 
-    rows = _build_csv_rows(flagged, triage_json)
-    df = pd.DataFrame(rows)
-    df.to_csv(csv_path, index=False)
+    csv_path.write_bytes(build_csv_bytes(flagged, triage_json, input_files))
     update_audit_csv(csv_path)
 
     print("[OK] Anomalies CSV exported")
     print("     CSV:  {}".format(csv_path.name))
-    print("     Rows: {} (disposition column blank for controller)".format(len(df)))
+    print("     Rows: {} (disposition column blank for controller)".format(
+        len(flagged)))
     return csv_path
 
 
-def build_csv_bytes(flagged, triage_json):
-    """Build the anomalies CSV in memory and return UTF-8 bytes."""
+def build_csv_bytes(flagged, triage_json, input_files=None):
+    """Build the anomalies CSV in memory and return UTF-8 bytes. Step 9c:
+    after the table, a blank line and the input files with their full
+    SHA-256, so the CSV carries the same hashes as the audit line
+    (input_files; None hashes the two input files). read_anomalies_csv
+    reads the table back without them."""
     import pandas as pd
     rows = _build_csv_rows(flagged, triage_json)
-    df = pd.DataFrame(rows)
-    return df.to_csv(index=False).encode("utf-8")
+    table = pd.DataFrame(rows).to_csv(index=False)
+    # The footer's rows end as the table's do
+    newline = "\r\n" if table.endswith("\r\n") else "\n"
+    footer = csv_hash_footer(input_files).replace("\n", newline)
+    return (table + footer).encode("utf-8")
