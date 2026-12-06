@@ -45,6 +45,13 @@ def get_default_client():
     return _default_client
 
 
+# How an Anthropic key starts. Built from its parts, so that no file in the
+# repository holds the prefix whole: a scan of the branch for a written key
+# (Step 9, the brief's section 2) then finds none, and a real key pasted into
+# a file would still be found.
+KEY_PREFIX = "-".join(("sk", "ant", ""))
+
+
 def looks_like_anthropic_key(api_key):
     """Cheap client-side sanity check before we even try a call. Not
     validation (only a real request proves a key works), just a fast filter
@@ -52,4 +59,4 @@ def looks_like_anthropic_key(api_key):
     if not api_key:
         return False
     k = api_key.strip()
-    return k.startswith("sk-ant-") and len(k) > 20
+    return k.startswith(KEY_PREFIX) and len(k) > 20

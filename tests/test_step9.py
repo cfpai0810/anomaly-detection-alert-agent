@@ -1,0 +1,737 @@
+"""Step 9: the P7 engineering kit on Project 3, line by line.
+
+9a  the model, claude-sonnet-5-5: one function makes every model call, the
+    request it sends, and every reply kind on both call paths (the command
+    line and the Close scan page's Run AI triage);
+9b  the figure check (src/checks.py, P7's, byte for byte) on the narrative
+    and each triage entry: the stored example's flags (none), the seeded
+    error, the box on the page, the command line and its text file, the
+    PDF, the audit line and the sign-off record;
+9c  hash lineage: one hash of an input file, the input files in the audit,
+    the outputs and the sign-off record;
+9d  the lock files and CI (the network guard and the count are in
+    test_guard.py and test_counts.py);
+9e  the README and the How it's built page;
+and the owner's live check (scripts/live_check.py), run with fakes only.
+
+No test reaches the network or needs a key: a fake client plays the model.
+"""
+
+import ast
+import json
+import re
+import runpy
+import shutil
+from pathlib import Path
+
+import anthropic
+import pytest
+
+from tests import step9_fakes as fakes
+
+ROOT = Path(__file__).resolve().parent.parent
+APP_DIR = ROOT / "streamlit_app"
+HOME = APP_DIR / "Home.py"
+SAMPLE_TRIAGE = ROOT / "data" / "sample_triage.json"
+
+INPUTS = {
+    "data/close_actuals.csv":
+        "97875ae3b9aa9935fdaf86b416f0939decb437020742fa80c5cc8073243a4ceb",
+    "data/account_history.csv":
+        "21e99d6e6fb2d9c71003f227929d38c73925971727c3f1161ffbf7b5d509c0a6",
+}
+CHECKS_SHA256 = "cf4b2daa5505a420fd572e3c0780b1545396509b94f126d0f49a1d37d5428aba"
+TEST_CHECKS_SHA256 = "b6d23f166d3c8120b3de365640bc412cc61d6a6682060ae6772c47f26b167adb"
+HASHING_SHA256 = "c76f79d0ee93bb35e532085153c91cf52811dc79ac313d3a1a13748da907b9dd"
+
+# The stored example's flags, exactly (the brief's 9b.8): none, on the
+# narrative and on each triage entry
+EXAMPLE_FLAGS = []
+# The worked example's cost line, at claude-sonnet-4-6's rates, as before
+EXAMPLE_COST_LINE = (
+    "2,121 tokens (1,191 in + 930 out). Estimated cost about EUR 0.02 (about "
+    "USD 0.02 at an assumed 1.08 USD/EUR). This is an estimate; your actual "
+    "cost is billed by Anthropic.")
+
+_CAPTURE = json.loads(SAMPLE_TRIAGE.read_text(encoding="utf-8"))
+# A live triage: the captured one with its first sentence a little longer, so
+# it is never the worked example's, and its JSON block; the check finds
+# nothing in it
+NARRATIVE = _CAPTURE["narrative"].replace(
+    "Three accounts need attention:", "Three accounts need attention this close:")
+TRIAGE = _CAPTURE["triage"]
+TEXT = NARRATIVE + "\n\n```json\n" + json.dumps({"triage": TRIAGE}, indent=2) + "\n```"
+FIRST, SECOND = TEXT[:400], TEXT[400:]
+# The same triage with the wrong z-score in its narrative
+SEEDED = TEXT.replace("spike with a z-score of 4.99", "spike with a z-score of 4.69")
+SEEDED_REASON = "'4.69' matches no figure Python computed."
+OUTCOMES = fakes.every_outcome(TEXT, FIRST, SECOND)
+IDS = [name for name, *_ in OUTCOMES]
+REQUEST_KEYS = {"model", "max_tokens", "messages", "output_config", "system"}
+
+
+@pytest.fixture(autouse=True)
+def _stand_in_key_accepted(monkeypatch):
+    """The key gate takes the stand-in key as complete; every other key is
+    judged by its real check."""
+    from streamlit_app.lib import claude_client, key_gate
+    real = claude_client.looks_like_anthropic_key
+    monkeypatch.setattr(key_gate, "looks_like_anthropic_key", lambda key: (
+        (key or "").strip().startswith(fakes.STAND_IN_KEY) or real(key)))
+
+
+@pytest.fixture
+def checked(monkeypatch):
+    """Every triage the figure check reads while the test runs, as
+    (narrative, triage entries)."""
+    import src.figures
+    calls = []
+    real = src.figures.check_triage
+
+    def check_triage(narrative, triage, run):
+        calls.append((narrative, triage))
+        return real(narrative, triage, run)
+
+    monkeypatch.setattr(src.figures, "check_triage", check_triage)
+    return calls
+
+
+@pytest.fixture(scope="module")
+def example():
+    from streamlit_app.lib.example import load_example
+    return load_example()
+
+
+def _sample_run():
+    """The sample close and history, flagged at the default thresholds, and
+    the figures the check reads against."""
+    from config import CLOSE_FILE, HISTORY_FILE
+    from src import figures
+    from src.step1_data_loader import load_close, load_history
+    from src.step2_detection_engine import detect_anomalies
+    close_df, history = load_close(CLOSE_FILE), load_history(HISTORY_FILE)
+    flagged, _ = detect_anomalies(close_df, history)
+    return flagged, figures.build(close_df, history, n_flagged=len(flagged))
+
+
+def _flags_of(narrative, triage):
+    from src import figures
+    return [(f.kind, f.text, f.figure)
+            for f in figures.check_triage(narrative, triage, _sample_run()[1])]
+
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch, checked):
+    """Runs main.py as the command line does, with a recording fake client and
+    the outputs in a temporary folder. Returns (exit code, stdout, the audit
+    lines, the client, the text files written)."""
+    import src.step3_triage_agent as agent
+    import src.step4_output_writer as writer
+    out = tmp_path / "output"
+    out.mkdir()
+    monkeypatch.setattr(writer, "OUTPUT_DIR", out)
+    monkeypatch.setattr(writer, "AUDIT_LOG", out / "audit_log.jsonl")
+
+    def run(outcome, capsys):
+        client = fakes.RecordingClient(outcome)
+        monkeypatch.setattr(agent, "_default_client", lambda: client)
+        code = 0
+        try:
+            runpy.run_path(str(ROOT / "main.py"), run_name="__main__")
+        except SystemExit as stop:
+            code = stop.code
+        stdout = capsys.readouterr().out
+        audit = out / "audit_log.jsonl"
+        lines = ([json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+                 if audit.exists() else [])
+        return code, stdout, lines, client, sorted(out.glob("*.txt"))
+    return run
+
+
+def _page(client, monkeypatch):
+    """The Close scan page with the fake client behind the key gate and the
+    stand-in key entered."""
+    from streamlit.testing.v1 import AppTest
+    monkeypatch.setattr(anthropic, "Anthropic", lambda api_key=None, **kwargs: client)
+    at = AppTest.from_file(str(HOME), default_timeout=180).run()
+    at.sidebar.text_input(key="byo_api_key").input(fakes.STAND_IN_KEY).run()
+    at.switch_page("views/close_scan.py").run()
+    assert not at.exception, at.exception
+    return at
+
+
+def _live(outcome, monkeypatch):
+    """The page with Run AI triage clicked at the default sensitivity."""
+    client = fakes.RecordingClient(outcome)
+    at = _page(client, monkeypatch)
+    at.button(key="run_triage").click().run()
+    assert not at.exception, at.exception
+    return at, client
+
+
+def _live_markdown(at):
+    return [m.value for m in at.tabs[1].markdown]
+
+
+def _boxes(values):
+    return [v for v in values if "Figures and words to check" in v]
+
+
+def _sign(at, name="A. Reviewer"):
+    at.text_input(key="cs_reviewer").input(name).run()
+    at.text_input(key="cs_sign").input("SIGN").run()
+    at.button(key="cs_signoff").click().run()
+    assert not at.exception
+
+
+# =============================================================================
+# 9a: the model
+# =============================================================================
+
+class Test9aTheModel:
+    def test_line1_the_model_block(self):
+        import config
+        assert (config.MODEL, config.EFFORT, config.MAX_TOKENS) == (
+            "claude-sonnet-5-5", "medium", 16000)
+
+    def test_line2_no_file_names_a_model_but_config(self, example):
+        named = re.compile(r"claude-(?:sonnet|opus|haiku)|\b(?:Sonnet|Opus|Haiku)\s+\d",
+                           re.IGNORECASE)
+        places = [ROOT / "main.py", ROOT / "review.py"] + [
+            path for folder in ("src", "streamlit_app", "scripts")
+            for path in sorted((ROOT / folder).rglob("*")) if path.is_file()]
+        found = []
+        for path in places:
+            rel = path.relative_to(ROOT).as_posix()
+            if "__pycache__" in rel or not path.exists():
+                continue
+            if named.search(path.read_text(encoding="utf-8", errors="replace")):
+                found.append(rel)
+        assert found == []
+        # The worked example keeps the model that wrote it (config.py's EXAMPLE_MODEL)
+        assert example["model"] == "claude-sonnet-4-6"
+
+    def test_line3_one_place_calls_the_model(self):
+        skip = {".git", "tests", "__pycache__", "venv", ".venv", "output", "generated"}
+        found = []
+        for path in ROOT.rglob("*"):
+            if not path.is_file() or skip & set(path.relative_to(ROOT).parts):
+                continue
+            if path.suffix not in (".py", ".md", ".txt", ".toml", ".yml", ".yaml", ".cfg"):
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            found += [path.relative_to(ROOT).as_posix()] * text.count("messages.create")
+        assert found == ["src/model_call.py"]
+
+    @staticmethod
+    def _request_is_the_kit(request):
+        assert set(request) == REQUEST_KEYS
+        assert request["model"] == "claude-sonnet-5-5"
+        assert request["max_tokens"] == 16000
+        assert request["output_config"] == {"effort": "medium"}
+        assert not {"temperature", "top_p", "top_k", "thinking"} & set(request)
+        assert [m["role"] for m in request["messages"]] == ["user"]
+
+    def test_line4_the_request_on_the_command_line(self, cli, capsys):
+        code, _, _, client, _ = cli(fakes.reply([fakes.text_block(TEXT)]), capsys)
+        assert code == 0
+        (request,) = client.requests
+        self._request_is_the_kit(request)
+
+    def test_line4_the_request_on_the_page(self, monkeypatch):
+        _, client = _live(fakes.reply([fakes.text_block(TEXT)]), monkeypatch)
+        (request,) = client.requests
+        self._request_is_the_kit(request)
+
+    @pytest.mark.parametrize("name, outcome, code, shown", OUTCOMES, ids=IDS)
+    def test_line5_every_outcome_on_the_command_line(self, cli, capsys, checked, name,
+                                                     outcome, code, shown):
+        from src.step3_triage_agent import strip_json_block
+        from streamlit_app.lib.errors import model_failure_message
+        exit_code, stdout, lines, _, texts = cli(outcome, capsys)
+        if code is None:
+            assert exit_code == 0
+            assert checked == [(strip_json_block(shown), TRIAGE)]
+            (line,) = lines
+            assert line["output_tokens"] == 612
+            (text,) = texts
+            written = text.read_text(encoding="utf-8")
+            assert strip_json_block(shown) in written
+            assert written.index(strip_json_block(shown)) < written.index(
+                "FIGURES AND WORDS TO CHECK")
+            assert stdout.index("CLOSE ANOMALY TRIAGE") < stdout.index(
+                "FIGURES AND WORDS TO CHECK")
+        else:
+            # One plain line; nothing written, no model text, and the figure
+            # check never runs on a text that does not exist
+            assert exit_code == 1
+            assert stdout.rstrip().endswith("[ERROR] " + model_failure_message(code))
+            assert "Traceback" not in stdout
+            assert "FIGURES AND WORDS TO CHECK" not in stdout
+            assert lines == [] and texts == [] and checked == []
+
+    @pytest.mark.parametrize("name, outcome, code, shown", OUTCOMES, ids=IDS)
+    def test_line5_every_outcome_on_the_page(self, monkeypatch, checked, example, name,
+                                             outcome, code, shown):
+        from src.step3_triage_agent import strip_json_block
+        from streamlit_app.lib.errors import model_failure_message
+        at, _ = _live(outcome, monkeypatch)
+        live = [call for call in checked if call[0] != example["narrative"]]
+        boxes = _boxes(_live_markdown(at))
+        if code is None:
+            assert at.session_state["triage_state"]["narrative"] == strip_json_block(shown)
+            assert live == [(strip_json_block(shown), TRIAGE)]
+            assert len(boxes) == 2       # under the triage, and in the sign-off
+            assert not at.error
+        else:
+            assert [e.value for e in at.error] == [model_failure_message(code)]
+            assert "Traceback" not in at.error[0].value
+            assert "triage_state" not in at.session_state
+            assert live == [] and boxes == []
+            assert "scan_audit" not in at.session_state
+
+    def test_line5_each_code_has_one_plain_message(self):
+        from streamlit_app.lib.errors import MODEL_FAILURE_MESSAGES
+        for code in ("model_refused", "reply_cut_off", "unreadable_reply"):
+            message = MODEL_FAILURE_MESSAGES[code]
+            assert message and "{" not in message and "Traceback" not in message
+
+    def test_line6_live_cost_at_two_and_ten_dollars(self, monkeypatch):
+        from streamlit_app.lib.cost import estimate_cost
+        cost = estimate_cost(1_000_000, 1_000_000, model="claude-sonnet-5-5")
+        assert round(cost["usd"], 6) == 12.0
+        assert round(estimate_cost(1_000_000, 0, model="claude-sonnet-4-6")["usd"], 6) == 3.0
+        # A live run is costed at the rates of the model that served it
+        at, _ = _live(fakes.reply([fakes.text_block(TEXT)], input_tokens=1_000_000,
+                                  output_tokens=1_000_000), monkeypatch)
+        captions = [c.value for c in at.tabs[1].caption]
+        assert any("about USD 12.00" in c for c in captions)
+
+    def test_line6_the_worked_example_cost_line_is_unchanged(self, example):
+        from streamlit.testing.v1 import AppTest
+        from streamlit_app.lib.cost import format_cost
+        assert format_cost(example["tokens_in"], example["tokens_out"],
+                           model=example["model"]) == EXAMPLE_COST_LINE
+        at = AppTest.from_file(str(HOME), default_timeout=180).run()
+        at.switch_page("views/close_scan.py").run()
+        assert EXAMPLE_COST_LINE in [c.value for c in at.tabs[0].caption]
+
+
+# =============================================================================
+# 9b: the figure check
+# =============================================================================
+
+class Test9bTheCheck:
+    def test_line7_the_check_is_p7s_byte_for_byte(self):
+        from src.hashing import file_sha256
+        assert file_sha256(ROOT / "src" / "checks.py") == CHECKS_SHA256
+        assert file_sha256(ROOT / "tests" / "test_checks.py") == TEST_CHECKS_SHA256
+
+    def test_line8_the_stored_examples_flags(self, example):
+        captured = json.loads(SAMPLE_TRIAGE.read_text(encoding="utf-8"))
+        assert _flags_of(captured["narrative"], captured["triage"]) == EXAMPLE_FLAGS
+        assert example["figure_flags"] == []
+
+    def test_line9_the_seeded_error_is_flagged(self):
+        captured = json.loads(SAMPLE_TRIAGE.read_text(encoding="utf-8"))
+        text = captured["narrative"]
+        assert text.count("z-score of 4.99") == 1
+        found = _flags_of(text.replace("z-score of 4.99", "z-score of 4.69"),
+                          captured["triage"])
+        assert [f for f in found if f not in EXAMPLE_FLAGS] == [("numeric", "4.69", None)]
+
+    def test_line9_each_triage_entry_is_checked(self):
+        captured = json.loads(SAMPLE_TRIAGE.read_text(encoding="utf-8"))
+        triage = [dict(entry) for entry in captured["triage"]]
+        triage[1]["headline"] = triage[1]["headline"].replace("(EUR 45k)", "(EUR 54k)")
+        assert _flags_of(captured["narrative"], triage) == [("numeric", "EUR 54k", None)]
+
+    def test_line9_prior_month_direction_words_are_not_read(self):
+        # The check knows budget, last year and forecast as comparators, so
+        # a prior-month variance carries against=None (the brief's 9b.5)
+        from src import figures
+        assert figures.AGAINST == {"prior": None, "budget": "budget",
+                                   "forecast": "forecast"}
+        flagged, run = _sample_run()
+        travel = [f for f in run.figures if f.name == "Travel & Ent"]
+        assert {f.against for f in travel} == {None, "budget", "forecast"}
+        assert not [f for f in travel if f.against is None and f.higher_is_better is not None]
+
+    def test_line10_the_box_on_the_worked_example(self, example):
+        from streamlit.testing.v1 import AppTest
+        from streamlit_app.lib.figure_box import figure_box_html
+        at = AppTest.from_file(str(HOME), default_timeout=180).run()
+        at.switch_page("views/close_scan.py").run()
+        values = [m.value for m in at.tabs[0].markdown]
+        assert _boxes(values) == [figure_box_html([])]
+        assert "The figure check found nothing to flag." in _boxes(values)[0]
+        # Under the model's text: after the recommended actions
+        actions = max(i for i, v in enumerate(values) if "RECOMMENDED ACTIONS" in v)
+        assert values.index(_boxes(values)[0]) == actions + 1
+
+    def test_line10_live_run_box_audit_and_signoff(self, monkeypatch):
+        from streamlit_app.lib.figure_box import figure_box_html
+        at, _ = _live(fakes.reply([fakes.text_block(SEEDED)]), monkeypatch)
+        flags = at.session_state["triage_state"]["figure_flags"]
+        assert [(f.kind, f.text, f.figure, f.reason) for f in flags] == [
+            ("numeric", "4.69", None, SEEDED_REASON)]
+        assert _live_markdown(at).count(figure_box_html(flags)) == 2
+        (row,) = at.session_state["scan_audit"]
+        assert row["figure_check"] == [{"kind": "numeric", "text": "4.69",
+                                        "figure": None, "reason": SEEDED_REASON}]
+        assert row["checks_sha256"] == CHECKS_SHA256
+        assert row["model"] == fakes.SERVED and row["effort"] == "medium"
+        _sign(at)
+        (row,) = at.session_state["scan_audit"]
+        assert row["status"] == "final"
+        assert row["acknowledged_flags"] == row["figure_check"]
+
+    def test_line10_the_command_line_its_text_file_and_review(self, cli, capsys,
+                                                               monkeypatch):
+        import review
+        import src.step4_output_writer as writer
+        from src.lineage import text_sha256
+        from src.step3_triage_agent import strip_json_block
+        code, stdout, (line,), _, (text,) = cli(
+            fakes.reply([fakes.text_block(SEEDED)]), capsys)
+        assert code == 0
+        assert SEEDED_REASON in stdout
+        written = text.read_text(encoding="utf-8")
+        assert written.index("FIGURES AND WORDS TO CHECK") < written.index(SEEDED_REASON)
+        assert [f["text"] for f in line["figure_check"]] == ["4.69"]
+        assert line["checks_sha256"] == CHECKS_SHA256
+        assert line["model"] == fakes.SERVED and line["effort"] == "medium"
+        # review.py is the command line's sign-off; every disposition is
+        # filled in first, so it asks nothing
+        csv_path = Path(line["csv_file"])
+        table = writer.read_anomalies_csv(csv_path)
+        table["disposition"] = "investigate"
+        csv_path.write_bytes(table.to_csv(index=False).encode("utf-8")
+                             + writer.csv_hash_footer().encode("utf-8"))
+        monkeypatch.setattr(review, "AUDIT_LOG", writer.AUDIT_LOG)
+        review.mark_reviewed("A. Reviewer")
+        signed = json.loads(writer.AUDIT_LOG.read_text(encoding="utf-8").splitlines()[-1])
+        assert signed["dispositions_filled"] == signed["dispositions_total"] == 3
+        assert signed["acknowledged_flags"] == line["figure_check"]
+        assert signed["input_files"] == INPUTS
+        assert signed["signed_text_sha256"] == text_sha256(
+            writer.triage_text(strip_json_block(SEEDED), TRIAGE))
+        assert SEEDED_REASON in capsys.readouterr().out
+
+    def test_line11_no_figure_name_is_a_short_word(self):
+        from src import figures
+        flagged, run = _sample_run()
+        names = {f.name.lower() for f in run.figures}
+        assert not names & set(figures.SHORT_WORDS)
+        assert figures.SHORT_WORDS == ("a", "an", "as", "at", "by", "in", "is", "it", "of",
+                                       "on", "or", "the", "to")
+        # "Travel and Ent", as the stored triage writes it, is a name too
+        assert "travel and ent" in names
+
+    def test_the_check_never_changes_the_text(self):
+        from src import figures
+        captured = json.loads(SAMPLE_TRIAGE.read_text(encoding="utf-8"))
+        before = json.dumps(captured, sort_keys=True)
+        figures.check_triage(captured["narrative"], captured["triage"], _sample_run()[1])
+        assert json.dumps(captured, sort_keys=True) == before
+
+
+# =============================================================================
+# 9c: hashes
+# =============================================================================
+
+class Test9cHashes:
+    def test_line12_one_hash_of_an_input_file(self):
+        from src.hashing import file_sha256
+        assert file_sha256(ROOT / "src" / "hashing.py") == HASHING_SHA256
+        offenders = []
+        places = [ROOT / "main.py", ROOT / "review.py", ROOT / "config.py"] + [
+            p for folder in ("src", "streamlit_app", "scripts")
+            for p in (ROOT / folder).rglob("*.py")]
+        for path in places:
+            rel = path.relative_to(ROOT).as_posix()
+            if rel == "src/hashing.py" or not path.exists():
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+                if name in ("file_digest",) or (name == "new" and node.args and getattr(
+                        node.args[0], "value", None) == "sha256"):
+                    offenders.append(rel)
+                if name == "sha256":
+                    # A hash of a text is fine: its argument is the text, encoded
+                    arg = node.args[0] if node.args else None
+                    encoded = (isinstance(arg, ast.Call)
+                               and getattr(arg.func, "attr", "") == "encode")
+                    if not encoded:
+                        offenders.append(rel)
+        assert offenders == []
+
+    def test_line13_a_sample_run_on_the_command_line(self, cli, capsys):
+        code, _, (line,), _, _ = cli(fakes.reply([fakes.text_block(TEXT)]), capsys)
+        assert code == 0
+        assert line["input_files"] == INPUTS
+        # The older fields keep their meaning and their values
+        assert line["close_hash"] == "sha256:" + INPUTS["data/close_actuals.csv"]
+        assert line["history_hash"] == "sha256:" + INPUTS["data/account_history.csv"]
+
+    def test_line13_the_page_gives_the_same_hashes(self, cli, capsys, monkeypatch):
+        _, _, (line,), _, _ = cli(fakes.reply([fakes.text_block(TEXT)]), capsys)
+        at, _ = _live(fakes.reply([fakes.text_block(TEXT)]), monkeypatch)
+        (row,) = at.session_state["scan_audit"]
+        assert row["input_files"] == line["input_files"] == INPUTS
+        assert (row["close_hash"], row["history_hash"]) == (
+            line["close_hash"], line["history_hash"])
+
+    def test_the_app_takes_no_upload(self):
+        # 9c.3: P3 reads its two sample files and takes no upload, so every
+        # hash of an input file is of a file on disk
+        for path in APP_DIR.rglob("*.py"):
+            assert "file_uploader" not in path.read_text(encoding="utf-8"), path
+
+    def test_line14_one_byte_changes_only_its_own_hash(self, tmp_path):
+        from src import lineage
+        copies = []
+        for rel in INPUTS:
+            copy = tmp_path / Path(rel).name
+            shutil.copyfile(ROOT / rel, copy)
+            copies.append(copy)
+        before = lineage.input_files(copies)
+        assert list(before.values()) == list(INPUTS.values())
+        target = copies[1]
+        data = bytearray(target.read_bytes())
+        data[-2] = data[-2] ^ 1
+        target.write_bytes(bytes(data))
+        after = lineage.input_files(copies)
+        assert [k for k in before if before[k] != after[k]] == [lineage.path_key(target)]
+
+    def test_line14_one_character_changes_only_the_signed_hash(self):
+        from src import lineage
+        signed = lineage.signoff_links(flags=[{"text": "x"}], input_files_used=INPUTS,
+                                       signed_text=TEXT)
+        other = lineage.signoff_links(flags=[{"text": "x"}], input_files_used=INPUTS,
+                                      signed_text=TEXT.replace("timing", "Timing", 1))
+        assert [k for k in signed if signed[k] != other[k]] == ["signed_text_sha256"]
+
+    def test_the_signoff_record_links_it_up(self, monkeypatch):
+        from src import lineage
+        from src.step3_triage_agent import strip_json_block
+        from src.step4_output_writer import triage_text
+        at, _ = _live(fakes.reply([fakes.text_block(TEXT)]), monkeypatch)
+        _sign(at)
+        (row,) = at.session_state["scan_audit"]
+        assert row["input_files"] == INPUTS
+        assert row["signed_text_sha256"] == lineage.text_sha256(
+            triage_text(strip_json_block(TEXT), TRIAGE))
+        assert row["acknowledged_flags"] == []
+
+    def test_the_outputs_carry_the_hashes_and_the_flags(self):
+        from src import figures, lineage
+        from src.step4_output_writer import (
+            build_csv_bytes, build_pdf_bytes, read_anomalies_csv,
+        )
+        from tests.test_pipeline import _extract_pdf_text
+        flagged, run = _sample_run()
+        narrative = SEEDED.split("\n\n```json")[0]
+        flags = figures.check_triage(narrative, TRIAGE, run)
+        pdf = _extract_pdf_text(build_pdf_bytes(
+            narrative, flagged, TRIAGE, 1, 1, figure_flags=flags, input_files=INPUTS))
+        for rel, sha in INPUTS.items():
+            assert "{} SHA-256 {}".format(rel, lineage.short(sha)) in pdf
+            assert sha not in pdf
+        assert "FIGURES AND WORDS TO CHECK" in pdf
+        assert SEEDED_REASON in pdf
+        csv = build_csv_bytes(flagged, TRIAGE).decode("utf-8")
+        for rel, sha in INPUTS.items():
+            assert re.search(r"^{},{}\r?$".format(re.escape(rel), sha), csv, re.MULTILINE)
+        assert len(read_anomalies_csv(csv.encode("utf-8"))) == len(flagged)
+
+
+# =============================================================================
+# 9d: the lock files and CI
+# =============================================================================
+
+class Test9dSuiteAndCI:
+    def test_line15_the_lock_files_are_exact_pins(self):
+        pin = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*==[0-9][^\s;]*$")
+        for name in ("requirements.txt", "requirements-dev.txt"):
+            for line in (ROOT / name).read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                assert (not line or line.startswith("#") or line.startswith("-r ")
+                        or pin.match(line)), (name, line)
+
+    def test_line16_ci_runs_on_both_pythons_without_secrets(self):
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        assert "python-version: [\"3.13\", \"3.14\"]" in workflow
+        assert "permissions:\n  contents: read" in workflow
+        assert "push:" in workflow and "pull_request:" in workflow
+        assert "secrets" not in workflow
+        assert "pip install -r requirements.txt -r requirements-dev.txt" in workflow
+
+
+# =============================================================================
+# 9e: the docs
+# =============================================================================
+
+class Test9eDocs:
+    def test_line18_the_readme_says_what_changed(self):
+        readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+        for said in ("claude-sonnet-5-5", "effort medium", "6 December 2026",
+                     "Figures and words to check",
+                     "flags for the reviewer and never blocks", "P7's check, byte for byte",
+                     "Numbers spelt out in words are not read",
+                     "A number binds to the nearest figure name in its clause",
+                     "need a favourable and an adverse movement",
+                     "direction words against the prior month are not checked",
+                     "input_files", "signed_text_sha256",
+                     "CI runs the suite on Python 3.13 and 3.14"):
+            assert said in readme, said
+
+    def test_line18_how_its_built_says_what_changed(self):
+        from streamlit.testing.v1 import AppTest
+        at = AppTest.from_file(str(APP_DIR / "views" / "how_its_built.py"),
+                               default_timeout=60).run()
+        assert not at.exception
+        text = " ".join(" ".join(m.value for m in at.markdown).split())
+        for said in ("claude-sonnet-5-5", "effort medium", "6 December 2026",
+                     "Figures and words to check", "never blocks",
+                     "P7's check, byte for byte", "Numbers spelt out in words are not read",
+                     "direction words against the prior month are not checked",
+                     "SHA-256", "Python 3.13 and 3.14"):
+            assert said in text, said
+
+
+
+
+# =============================================================================
+# Section 7: the owner's live check (scripts/live_check.py), with fakes only
+# =============================================================================
+
+def _live_check():
+    """scripts/live_check.py as a module; each test replaces its git calls."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "live_check", ROOT / "scripts" / "live_check.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _git_says(branch="step9", head="1" * 40, changed=""):
+    answers = {("rev-parse", "--abbrev-ref", "HEAD"): branch,
+               ("rev-parse", "HEAD"): head,
+               ("status", "--porcelain", "--untracked-files=no"): changed}
+    return lambda *args: answers[args]
+
+
+def _never_built():
+    pytest.fail("a client was built")
+
+
+LIVE_LINE_KEYS = {"app", "call", "model_asked", "model_served", "stop_reason", "effort",
+                  "input_tokens", "output_tokens", "code", "flags", "input_files"}
+
+
+def _live_check_run(client, tmp_path, monkeypatch):
+    """main() at the expected head with the fake client given: (lines, raw file)."""
+    import dotenv
+    monkeypatch.setattr(dotenv, "load_dotenv", dotenv.load_dotenv)
+    check = _live_check()
+    monkeypatch.setattr(check, "_git", _git_says())
+    monkeypatch.setattr(check, "build_client", lambda: client)
+    out = tmp_path / "results.jsonl"
+    assert check.main(["--expect-head", "1" * 40, "--out", str(out)]) == 0
+    raw = out.read_text(encoding="utf-8")
+    return [json.loads(line) for line in raw.splitlines()], raw
+
+
+class TestLiveCheckGates:
+    @pytest.mark.parametrize("git, said", [
+        (dict(branch="main"), "not step9"),
+        (dict(head="2" * 40), "the head is"),
+        (dict(changed=" M config.py"), "a tracked file has changed"),
+    ], ids=["another branch", "another head", "a changed file"])
+    def test_it_stops_before_anything_is_sent(self, git, said, tmp_path, monkeypatch,
+                                              capsys):
+        import dotenv
+        monkeypatch.setattr(dotenv, "load_dotenv", dotenv.load_dotenv)
+        check = _live_check()
+        monkeypatch.setattr(check, "_git", _git_says(**git))
+        monkeypatch.setattr(check, "build_client", _never_built)
+        out = tmp_path / "results.jsonl"
+        assert check.main(["--expect-head", "1" * 40, "--out", str(out)]) == 2
+        printed = capsys.readouterr().out
+        assert "Nothing was sent" in printed and said in printed
+        assert not out.exists()
+
+    def test_the_results_file_sits_outside_the_clone(self, tmp_path, monkeypatch, capsys):
+        import dotenv
+        monkeypatch.setattr(dotenv, "load_dotenv", dotenv.load_dotenv)
+        check = _live_check()
+        monkeypatch.setattr(check, "_git", _git_says())
+        monkeypatch.setattr(check, "build_client", _never_built)
+        assert check.main(["--expect-head", "1" * 40,
+                           "--out", str(ROOT / "results.jsonl")]) == 2
+        assert "inside the clone" in capsys.readouterr().out
+        assert not (ROOT / "results.jsonl").exists()
+        assert check.out_problem(tmp_path / "results.jsonl") is None
+
+    def test_the_client_is_anthropics_api_with_no_retries(self, monkeypatch):
+        check = _live_check()
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "stand-in")
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+        client = check.build_client()
+        assert str(client.base_url).rstrip("/") == "https://api.anthropic.com"
+        assert client.max_retries == 0
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+        with pytest.raises(SystemExit, match="Nothing was sent"):
+            check.build_client()
+
+    def test_it_names_no_model_and_reads_the_key_from_the_environment_only(self):
+        source = (ROOT / "scripts" / "live_check.py").read_text(encoding="utf-8")
+        assert "claude-" not in source
+        assert source.count("ANTHROPIC_API_KEY") == 3
+        assert 'os.environ.get("ANTHROPIC_API_KEY"' in source
+        assert "getenv" not in source and "environ[" not in source
+
+    def test_no_env_file_is_read(self, monkeypatch):
+        import dotenv
+        monkeypatch.setattr(dotenv, "load_dotenv", dotenv.load_dotenv)
+        _live_check()._no_env_file()
+        assert dotenv.load_dotenv() is False
+
+
+class TestLiveCheckLines:
+    def test_one_line_for_the_triage_with_no_key_and_no_text(self, tmp_path,
+                                                             monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "stand-in")
+        client = fakes.RecordingClient(fakes.reply([fakes.thinking_block(),
+                                                    fakes.text_block(TEXT)]))
+        lines, raw = _live_check_run(client, tmp_path, monkeypatch)
+        assert len(lines) == 1 == len(client.requests)
+        assert set(client.requests[0]) == REQUEST_KEYS
+        line = lines[0]
+        assert set(line) == LIVE_LINE_KEYS
+        assert (line["app"], line["call"], line["model_asked"], line["model_served"],
+                line["stop_reason"], line["effort"], line["input_tokens"],
+                line["output_tokens"], line["code"], line["flags"]) == (
+            "P3", "triage", "claude-sonnet-5-5", fakes.SERVED, "end_turn", "medium",
+            1742, 612, None, [])
+        assert line["input_files"] == INPUTS
+        assert "RECOMMENDED ACTIONS" not in raw and "stand-in" not in raw
+        assert "sk-" not in raw and "request_id" not in raw
+
+    def test_a_seeded_error_shows_in_the_line(self, tmp_path, monkeypatch):
+        client = fakes.RecordingClient(fakes.reply([fakes.text_block(SEEDED)]))
+        lines, raw = _live_check_run(client, tmp_path, monkeypatch)
+        assert [flag["text"] for flag in lines[0]["flags"]] == ["4.69"]
+
+    @pytest.mark.parametrize("name, outcome, code, shown", OUTCOMES[2:], ids=IDS[2:])
+    def test_a_failure_is_one_line_with_its_code(self, name, outcome, code, shown,
+                                                 tmp_path, monkeypatch):
+        lines, raw = _live_check_run(fakes.RecordingClient(outcome), tmp_path, monkeypatch)
+        assert len(lines) == 1
+        assert lines[0]["code"] == code and lines[0]["flags"] is None
+        assert lines[0]["input_files"] == INPUTS

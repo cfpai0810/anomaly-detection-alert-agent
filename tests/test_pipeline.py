@@ -54,7 +54,7 @@ from src.step3_triage_agent import parse_triage_json, strip_json_block, build_pr
 from src.step4_output_writer import (
     write_output, export_anomalies_csv,
     build_pdf_bytes, build_csv_bytes, file_sha256,
-    _normalise_account, _build_triage_lookup,
+    _normalise_account, _build_triage_lookup, read_anomalies_csv,
 )
 from streamlit_app.lib.sensitivity import (
     LEVELS, BASELINE_INDEX, MATERIALITY_FACTORS, Z_CUTOFFS,
@@ -486,7 +486,7 @@ class TestOutputWriting:
     def test_csv_row_per_flagged(self, flagged, tmp_dirs):
         out_dir, audit_log = tmp_dirs
         csv_path = export_anomalies_csv(flagged, self.MOCK_JSON)
-        df = pd.read_csv(csv_path)
+        df = read_anomalies_csv(csv_path)
         assert len(df) == len(flagged)
 
     def test_csv_travel_gets_agent_data(self, flagged, tmp_dirs):
@@ -967,7 +967,7 @@ class TestInMemoryBuilders:
 
     def test_csv_row_per_flagged(self, flagged):
         csv_bytes = build_csv_bytes(flagged, self.MOCK_TRIAGE_JSON)
-        df = pd.read_csv(io.BytesIO(csv_bytes))
+        df = read_anomalies_csv(csv_bytes)
         assert len(df) == len(flagged)
 
     def test_csv_agent_columns_populated(self, flagged):
@@ -1481,12 +1481,25 @@ import httpx
 
 from streamlit_app.lib.errors import (
     friendly_message, failure_code, model_failure_message,
-    MODEL_FAILURE_MESSAGES, KEY_LOOKS_COMPLETE,
+    MODEL_FAILURE_MESSAGES, KEY_LOOKS_COMPLETE, ModelCallFailed,
 )
 from src.step3_triage_agent import call_claude
 
 APP_HOME = Path(__file__).resolve().parent.parent / "streamlit_app" / "Home.py"
-TEST_KEY = "sk-ant-api03-" + "x" * 90
+# The stand-in key (Step 9): never a key's own prefix. The key gate's format
+# check takes it for the tests in this file (_stand_in_key_accepted below);
+# test_step9.py tests the real check.
+TEST_KEY = "stand-in"
+
+
+@pytest.fixture(autouse=True)
+def _stand_in_key_accepted(monkeypatch):
+    """The key gate takes a key that starts with the stand-in text as
+    complete, and judges every other key by its real check."""
+    from streamlit_app.lib import claude_client, key_gate
+    real = claude_client.looks_like_anthropic_key
+    monkeypatch.setattr(key_gate, "looks_like_anthropic_key", lambda key: (
+        (key or "").strip().startswith(TEST_KEY) or real(key)))
 
 
 def _sdk_status_error(cls, status):
@@ -1552,12 +1565,15 @@ class TestPlainFailureMessages:
 
     @pytest.mark.parametrize("cls,status,code", SDK_CASES)
     def test_item55_engine_wrap_still_maps(self, cls, status, code):
-        """call_claude wraps the SDK error in RuntimeError; the cause chain
-        still leads to the right plain line, never the generic one."""
+        """call_claude raises a RuntimeError for the SDK's error that leads
+        to the right plain line, never the generic one. Since Step 9a,
+        src/model_call.py maps the error to its code, and the RuntimeError is
+        ModelCallFailed with that code."""
         client = _RaisingClient(_sdk_status_error(cls, status))
         with pytest.raises(RuntimeError) as info:
             call_claude("system", "user", client=client)
-        assert isinstance(info.value.__cause__, cls)
+        assert isinstance(info.value, ModelCallFailed)
+        assert info.value.code == code
         assert friendly_message(info.value) == model_failure_message(code)
 
     def test_item55_wrapped_connection_error_maps(self):
@@ -1697,7 +1713,7 @@ def _sample_capture():
 def _canned_reply(text, tokens_in=1191, tokens_out=930):
     """A stand-in for the SDK's message object."""
     return SimpleNamespace(
-        content=[SimpleNamespace(text=text)],
+        content=[SimpleNamespace(type="text", text=text)],
         usage=SimpleNamespace(input_tokens=tokens_in, output_tokens=tokens_out),
         stop_reason="end_turn",
     )
@@ -1866,16 +1882,18 @@ class TestCliCostLine:
         call_claude("system", "user", client=_ReplyingClient(_canned_reply("x " * 200)))
         out = capsys.readouterr().out
         line = next(l for l in out.splitlines() if "Approx cost" in l)
-        # 1,191 x 3.00 / 1M + 930 x 15.00 / 1M = 0.003573 + 0.013950 = 0.017523
-        assert line.strip() == "Approx cost:   USD 0.0175"
+        # At claude-sonnet-5-5's rates (the reply names no model):
+        # 1,191 x 2.00 / 1M + 930 x 10.00 / 1M = 0.002382 + 0.009300 = 0.011682
+        assert line.strip() == "Approx cost:   USD 0.0117"
         assert "EUR" not in line
 
     def test_item57_cli_cost_reads_config_rates(self, capsys):
-        with patch("src.step3_triage_agent.COST_INPUT_USD_PER_MTOK", 6.0):
+        with patch.dict("config.MODEL_RATES_USD_PER_MTOK",
+                        {"claude-sonnet-5-5": (6.00, 10.00)}):
             call_claude("system", "user", client=_ReplyingClient(_canned_reply("x " * 200)))
         line = next(l for l in capsys.readouterr().out.splitlines() if "Approx cost" in l)
-        # 1,191 x 6.00 / 1M + 930 x 15.00 / 1M = 0.007146 + 0.013950 = 0.021096
-        assert line.strip() == "Approx cost:   USD 0.0211"
+        # 1,191 x 6.00 / 1M + 930 x 10.00 / 1M = 0.007146 + 0.009300 = 0.016446
+        assert line.strip() == "Approx cost:   USD 0.0164"
 
 
 class TestSidebarState:
@@ -1921,7 +1939,7 @@ class TestKeyGateExpander:
 
     def test_ux1_warning_inside_expander(self):
         at = _app_test()
-        at.sidebar.text_input(key="byo_api_key").input("sk-ant-short").run()
+        at.sidebar.text_input(key="byo_api_key").input("short").run()
         assert len(at.sidebar.expander[0].warning) == 1
         assert at.sidebar.caption[-1].value == LIVE_OFF
 
@@ -2328,8 +2346,14 @@ from src.signoff import (
 from streamlit_app.lib.triage_helpers import flag_reasons, outstanding_lines
 
 _SIGN_MEANS = ("Signing says you have read the result against the figures "
-               "above. The figures come from Python. This version does not "
-               "check the numbers in the model's wording.")
+               "above. The figures come from Python. The figure check flags "
+               "numbers and direction words in the model's wording that the "
+               "figures do not support; it never blocks, and signing "
+               "acknowledges every flag listed below.")
+# The figure check's box in the DRAFT section (Step 9b): the stand-in replies
+# with the worked example's capture, which it flags nothing in
+from streamlit_app.lib.figure_box import figure_box_html  # noqa: E402
+_NOTHING_FLAGGED_BOX = figure_box_html([])
 _DRAFT_CHIP = '<span class="sc-status draft">DRAFT</span>'
 _FINAL_CHIP = '<span class="sc-status final">FINAL</span>'
 # The flagged accounts at the default sensitivity, as the section lists them
@@ -2449,7 +2473,8 @@ class TestStep5bSignOff:
                             "#### Scan results", "#### AI triage", "#### Sign-off"]
         section = _signoff_section(at)
         assert section == ["#### Sign-off", _SIGN_MEANS, _DRAFT_CHIP,
-                           "Outstanding before you sign:", section[4]]
+                           "Outstanding before you sign:", section[4],
+                           _NOTHING_FLAGGED_BOX]
         assert _numbered(section[4]) == _DEFAULT_FLAGS
         assert [(t.label, t.help) for t in live.text_input
                 if t.key in ("cs_reviewer", "cs_sign")] == [
@@ -2610,8 +2635,7 @@ class TestStep5bSignOff:
         # The key is not an input of the result: only a new run is.
         at = _triaged()
         _sign(at)
-        at.sidebar.text_input(key="byo_api_key").input(
-            "sk-ant-api03-" + "y" * 90).run()
+        at.sidebar.text_input(key="byo_api_key").input(TEST_KEY + "-2").run()
         assert not at.exception
         assert _signoff_section(at)[2].startswith(_FINAL_CHIP)
         assert _download_labels(at)[-1] == "Download the FINAL PDF"
@@ -2793,6 +2817,7 @@ def _draft_top(flags=_DEFAULT_FLAGS):
             ("markdown", _DRAFT_CHIP), ("markdown", "Outstanding before you sign:"),
             ("markdown", "\n".join("{}. {}".format(i, line)
                                    for i, line in enumerate(flags, start=1))),
+            ("markdown", _NOTHING_FLAGGED_BOX),
             ("text_input", "Reviewer name"), ("text_input", WORD_LABEL),
             ("button", "Sign off")]
 
