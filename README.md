@@ -72,6 +72,49 @@ marked low with its reasoning.
 
 ---
 
+## The model and the figure check
+
+**The model.** The app calls `claude-sonnet-5-5`, effort medium, through one
+function, `src/model_call.py`, which makes every model call, on the command
+line and on the web page alike. A reply is read by its stop reason first: a
+refusal, a reply cut off at the token limit, or a reply with no text shows one
+plain line and none of its text, and nothing is written. The cost estimate
+uses the rates of the model that served the run, read from Anthropic's pricing
+page on 6 December 2026: `claude-sonnet-5-5` at USD 2 per million input tokens
+and USD 10 per million output tokens. The worked example was written by
+`claude-sonnet-4-6` and is costed at that model's rates, USD 3 and USD 15, so
+its cost line reads as before.
+
+**The figure check.** Every triage, live or the worked example, passes through
+the figure check before it is shown: the narrative, and each triage entry's
+headline, story and hypothesis. It is P7's check, byte for byte
+(`src/checks.py`). It reads every number written in digits, with its units and
+sign (44k is 44,000), and the direction words (above, below, favourable,
+adverse, missed, offset and their kin), and compares them with the figures
+Python computed for the scan (`src/figures.py`): each account's actual and its
+three benchmarks, its variance against each benchmark in euros and per cent,
+its modified z-score, the thresholds it was scanned at, and the scan's counts.
+It flags for the reviewer and never blocks: the text is never changed. The
+flags appear under the triage in a box headed "Figures and words to check",
+after the narrative on the command line and in its text file, in a section of
+a new PDF, in the audit line as `figure_check` with `checks_sha256`, and in
+the sign-off record as `acknowledged_flags`. The committed sample output, CSV
+and PDF are records and stay as they were. The worked example has nothing
+flagged.
+
+Its limits, each in one sentence:
+
+- Numbers spelt out in words are not read ("Three accounts need attention").
+- A number binds to the nearest figure name in its clause: most of the worked
+  example's numbers ("a z-score of 4.99", "EUR 44k to 47k") sit in clauses
+  that name no account, so each is checked against every figure of the scan,
+  not only its own account's.
+- Offset words need a favourable and an adverse movement.
+- The check knows budget, last year and forecast as comparators, so direction
+  words against the prior month are not checked; the prior-month numbers are.
+
+---
+
 ## Human review and sign-off
 
 Detection and triage do not close the loop. The controller does.
@@ -87,14 +130,19 @@ python review.py "Your Name"
 
 The script checks that every anomaly has a disposition and warns if any are
 blank before recording who reviewed and when. The agent informs the decision;
-the controller makes it, and the audit trail proves it was made.
+the controller makes it, and the audit trail proves it was made. The signed
+record also keeps every figure check flag acknowledged (`acknowledged_flags`),
+the run's `input_files` and `signed_text_sha256`, the SHA-256 of the exact
+triage signed.
 
 On the live demo, a live triage ends with a Sign-off section: the flagged
 accounts are listed, and a named reviewer types SIGN to sign the result off.
 Until then the review PDF is a DRAFT; once signed it is FINAL and carries the
 reviewer's name and the time. The name and time go into that PDF and the
 session's audit list only. They are not stored on the server, and the name is
-not verified.
+not verified. The summary above the boxes lists every figure check flag, and
+the signed row keeps them as `acknowledged_flags`, with the run's
+`input_files` and `signed_text_sha256`.
 
 ---
 
@@ -111,7 +159,7 @@ pip install -r requirements.txt
 Add your Anthropic API key to a `.env` file:
 
 ```
-ANTHROPIC_API_KEY=sk-ant-your-key-here
+ANTHROPIC_API_KEY=your-key-here
 ```
 
 Run:
@@ -139,6 +187,11 @@ src/
   step3_triage_agent.py          Layer 4: prompt, Claude call, JSON parsing
   step4_output_writer.py         Layer 5: text, PDF, anomalies CSV, audit
   signoff.py                     The sign-off rule: a named reviewer types SIGN (DRAFT or FINAL)
+  model_call.py                  The one function that calls the model
+  checks.py                      The figure check, P7's, byte for byte
+  figures.py                     The figures a triage is checked against
+  hashing.py                     The one hash of an input file, P7's, byte for byte
+  lineage.py                     The input files a run read, and the text signed
 
 data/
   close_actuals.csv              One close: account, actual, budget, prior, forecast
@@ -151,8 +204,14 @@ docs/
 
 output/                          Generated files (gitignored)
 tests/
-  test_pipeline.py               249 tests
-  test_signoff.py                9 tests: the sign-off rule
+  conftest.py                    The network guard and the generated test count
+  test_pipeline.py               The pipeline, the pages and the review fixes
+  test_signoff.py                The sign-off rule
+  test_checks.py                 The figure check (P7's tests, byte for byte)
+  test_hashing.py                The file hash (P7's tests, byte for byte)
+  test_step9.py                  The model, the figure check and the hashes
+  test_guard.py                  The network guard
+  test_counts.py                 The generated test count
 ```
 
 ---
@@ -211,7 +270,13 @@ sign-off. The web app does not write to this file.
   "output_file":      "output/close_triage_2026-07-11.txt",
   "pdf_file":         "output/close_review_2026-07-11.pdf",
   "csv_file":         "output/anomalies_2026-07-11.csv",
-  "model":            "claude-sonnet-4-6",
+  "model":            "claude-sonnet-5-5",
+  "effort":           "medium",
+  "input_files":      {"data/close_actuals.csv": "97875ae3...",
+                       "data/account_history.csv": "21e99d6e..."},
+  "triage_sha256":    "...",
+  "figure_check":     [],
+  "checks_sha256":    "cf4b2daa...",
   "input_tokens":     1600,
   "output_tokens":    900,
   "stop_reason":      "end_turn",
@@ -225,16 +290,38 @@ Two separate hashes, one for the close and one for the history, mean it is
 always possible to tell which input changed between runs. After sign-off, the
 record also carries `reviewed_by`, `reviewed_at`, and the disposition counts.
 
+Each input file is hashed from its raw bytes (SHA-256, `src/hashing.py`, P7's)
+and recorded in full as `input_files`, keyed by its path. `close_hash` and
+`history_hash` keep their meaning and their values. A new PDF prints the
+first 12 characters of each, and the anomalies CSV carries them in full after
+its table. `triage_sha256` is the SHA-256 of the triage the run wrote, its
+narrative and its entries; `python review.py` keeps it as
+`signed_text_sha256`, with the flags acknowledged, and the web sign-off record
+holds the same `input_files` and `signed_text_sha256`, so a signed result
+names the inputs it came from.
+
 ---
 
 ## Test suite
 
-258 tests. No real API calls. A full run takes about one to two minutes:
+<!-- test-count: written by tests/conftest.py after a full, passing run, from generated/test_counts.json; never typed -->
+The suite has **584 tests**, counted by its last full, passing run (`generated/test_counts.json`).
+<!-- /test-count -->
+
+The suite blocks every connection that leaves this machine, including during
+imports and fixtures. Connections to localhost are allowed for local stand-in
+servers. No test makes a real API call: a fake client plays the model, with
+every reply kind on both call paths.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest tests -v
+python -m pytest
 ```
+
+A full, passing run writes the count above and `generated/test_counts.json`;
+when tests are added or removed, run `python -m pytest --update-counts` once.
+CI runs the suite on Python 3.13 and 3.14 on every push and pull request,
+installed from the lock files (`.github/workflows/tests.yml`).
 
 The classes cover data loading, the near-zero variance guard, the three-part
 materiality rule, per-account thresholds, the modified z-score (including its

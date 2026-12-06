@@ -22,6 +22,7 @@ from streamlit_app.lib.theme import inject_css, header_html
 from streamlit_app.lib.governance_flow import governance_flow_html
 from streamlit_app.lib.governance_lifecycle import governance_lifecycle_html
 from streamlit_app.lib.pipeline_flow import pipeline_flow_html
+from config import EFFORT, MODEL, MODEL_RATES_USD_PER_MTOK
 
 st.markdown(inject_css(), unsafe_allow_html=True)
 
@@ -77,7 +78,9 @@ st.write(
     "and a requires-review flag. The hashes are the lineage: they prove "
     "which data produced this triage, so a run can always be traced and "
     "reproduced. This is what a finance function needs before it will "
-    "rely on a tool, assisted by AI or not.")
+    "rely on a tool, assisted by AI or not. The record also keeps the model "
+    "that served the run and the figure check's flags, and a sign-off keeps "
+    "every flag acknowledged and the SHA-256 of the exact triage signed.")
 
 st.info(
     "In one line: the model reads the flagged accounts and writes the "
@@ -150,6 +153,63 @@ st.write(
     "- **Requires-review flag.** Set when accounts are flagged, when "
     "the model's response was truncated, or when the output is "
     "suspiciously short.")
+
+st.markdown("---")
+
+
+# -- The model and the figure check (Step 9) -----------------------------------
+st.markdown("#### The model and the figure check")
+_RATE_IN, _RATE_OUT = MODEL_RATES_USD_PER_MTOK[MODEL]
+st.write(
+    "The triage comes from {model}, run at effort {effort}, through one "
+    "function that makes every model call. A reply is read by its stop reason "
+    "first: a refusal, a reply cut off at the token limit, or a reply with no "
+    "text shows one plain line and none of its text. A live run is costed at "
+    "the rates of the model that served it: for {model}, USD {rin:g} per "
+    "million input tokens and USD {rout:g} per million output tokens, read "
+    "from Anthropic's pricing page on 6 December 2026. The worked example was "
+    "written by an earlier model and keeps that model's rates.".format(
+        model=MODEL, effort=EFFORT, rin=_RATE_IN, rout=_RATE_OUT))
+st.write(
+    "Every triage, live or the worked example, passes through the figure "
+    "check before it is shown: the narrative, and each triage entry's "
+    "headline, story and hypothesis. It is P7's check, byte for byte. It "
+    "reads each number written in digits, with its units and sign, and the "
+    "direction words (above, below, favourable, adverse, missed, offset and "
+    "their kin), and compares them with the figures Python computed for the "
+    "scan: each account's actual and its three benchmarks, its variance "
+    "against each benchmark, its modified z-score and the thresholds it was "
+    "scanned at. It flags for the reviewer and never blocks: the text is "
+    "never changed. The flags show in the Figures and words to check box "
+    "under the triage, after the narrative on the command line and in its "
+    "text file, in the PDF, in the audit record and in the sign-off. The "
+    "worked example has nothing flagged.")
+st.markdown("Its limits:")
+for _limit in (
+        "Numbers spelt out in words are not read.",
+        "A number binds to the nearest figure name in its clause: most of the "
+        "worked example's numbers sit in clauses that name no account, so "
+        "each is checked against every figure of the scan, not only its own "
+        "account's.",
+        "Offset words need a favourable and an adverse movement.",
+        "The check knows budget, last year and forecast as comparators, so "
+        "direction words against the prior month are not checked; the "
+        "prior-month numbers are."):
+    st.markdown("- " + _limit)
+
+st.markdown("**The input hashes.**")
+st.write(
+    "Every run hashes its two input files, the close and the history, from "
+    "their raw bytes (SHA-256). The audit record keeps them in full as "
+    "input_files, beside the older close and history hashes, a new PDF "
+    "prints the first 12 characters of each, and the anomalies CSV carries "
+    "them in full. The sign-off record holds the same input hashes and the "
+    "SHA-256 of the exact triage signed, so a signed result names the inputs "
+    "it came from.")
+st.write(
+    "Every reply kind the model can give is tested on both call paths with a "
+    "fake client, and no test reaches the network. CI runs the suite on "
+    "Python 3.13 and 3.14 on every push.")
 
 st.markdown("---")
 
