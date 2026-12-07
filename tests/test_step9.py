@@ -12,6 +12,8 @@
 9d  the lock files and CI (the network guard and the count are in
     test_guard.py and test_counts.py);
 9e  the README and the How it's built page;
+9g  the short-output rule in words, the live check's text and seconds, and
+    the words that were no longer true;
 and the owner's live check (scripts/live_check.py), run with fakes only.
 
 No test reaches the network or needs a key: a fake client plays the model.
@@ -654,16 +656,24 @@ def _never_built():
 
 
 LIVE_LINE_KEYS = {"app", "call", "model_asked", "model_served", "stop_reason", "effort",
-                  "input_tokens", "output_tokens", "code", "flags", "input_files"}
+                  "input_tokens", "output_tokens", "code", "flags", "input_files",
+                  "text", "seconds"}
+# The key prefix, by its parts, so no file in the branch holds it whole
+KEY_PREFIX = "-".join(("sk", "ant"))
 
 
-def _live_check_run(client, tmp_path, monkeypatch):
-    """main() at the expected head with the fake client given: (lines, raw file)."""
+def _live_check_run(client, tmp_path, monkeypatch, ticks=None):
+    """main() at the expected head with the fake client given: (lines, raw file).
+    ticks, when given, are the clock's readings, in turn."""
     import dotenv
+    from types import SimpleNamespace
     monkeypatch.setattr(dotenv, "load_dotenv", dotenv.load_dotenv)
     check = _live_check()
     monkeypatch.setattr(check, "_git", _git_says())
     monkeypatch.setattr(check, "build_client", lambda: client)
+    if ticks is not None:
+        clock = iter(ticks)
+        monkeypatch.setattr(check, "time", SimpleNamespace(monotonic=lambda: next(clock)))
     out = tmp_path / "results.jsonl"
     assert check.main(["--expect-head", "1" * 40, "--out", str(out)]) == 0
     raw = out.read_text(encoding="utf-8")
@@ -727,8 +737,8 @@ class TestLiveCheckGates:
 
 
 class TestLiveCheckLines:
-    def test_one_line_for_the_triage_with_no_key_and_no_text(self, tmp_path,
-                                                             monkeypatch):
+    def test_one_line_for_the_triage_with_its_text_and_no_key(self, tmp_path,
+                                                              monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "stand-in")
         client = fakes.RecordingClient(fakes.reply([fakes.thinking_block(),
                                                     fakes.text_block(TEXT)]))
@@ -743,8 +753,12 @@ class TestLiveCheckLines:
             "P3", "triage", "claude-sonnet-5-5", fakes.SERVED, "end_turn", "medium",
             1742, 612, None, [])
         assert line["input_files"] == INPUTS
-        assert "RECOMMENDED ACTIONS" not in raw and "stand-in" not in raw
-        assert "sk-" not in raw and "request_id" not in raw
+        # The triage the page and the command line show; never the thinking
+        assert line["text"] == {"narrative": NARRATIVE.strip(), "triage": TRIAGE}
+        assert "Stand-in reasoning" not in raw
+        assert isinstance(line["seconds"], float) and line["seconds"] >= 0
+        assert "stand-in" not in raw
+        assert KEY_PREFIX not in raw and "request_id" not in raw
 
     def test_a_seeded_error_shows_in_the_line(self, tmp_path, monkeypatch):
         client = fakes.RecordingClient(fakes.reply([fakes.text_block(SEEDED)]))
@@ -758,3 +772,204 @@ class TestLiveCheckLines:
         assert len(lines) == 1
         assert lines[0]["code"] == code and lines[0]["flags"] is None
         assert lines[0]["input_files"] == INPUTS
+        # A failure shows no text: the line's text is null
+        assert lines[0]["text"] is None and "\"text\": null" in raw
+        assert isinstance(lines[0]["seconds"], float)
+
+
+class TestLiveCheck9g:
+    """9g.2: each line gains the triage the app shows (null for a failure)
+    and the call's seconds; no line holds a request id or the key prefix."""
+
+    def test_a_fake_replys_text_is_in_its_line(self, tmp_path, monkeypatch):
+        entry = {"account": "Marketing Spend", "priority": "HIGH",
+                 "headline": "A stand-in headline.", "story": "A stand-in story.",
+                 "hypothesis": "A stand-in hypothesis."}
+        shown = "A stand-in narrative of a few words."
+        reply_text = shown + "\n\n```json\n" + json.dumps({"triage": [entry]}) + "\n```"
+        client = fakes.RecordingClient(fakes.reply([fakes.thinking_block(),
+                                                    fakes.text_block(reply_text)]))
+        lines, raw = _live_check_run(client, tmp_path, monkeypatch)
+        assert lines[0]["text"] == {"narrative": shown, "triage": [entry]}
+
+    def test_the_text_is_what_the_page_and_the_command_line_show(
+            self, tmp_path, monkeypatch, cli, capsys):
+        outcome = fakes.reply([fakes.thinking_block(), fakes.text_block(TEXT)])
+        lines, _ = _live_check_run(fakes.RecordingClient(outcome), tmp_path, monkeypatch)
+        text = lines[0]["text"]
+        at, _ = _live(outcome, monkeypatch)
+        state = at.session_state["triage_state"]
+        assert text["narrative"] == state["narrative"]
+        assert all(entry in text["triage"] for entry in state["matched"].values())
+        assert state["signed_text"].endswith(json.dumps(text["triage"], indent=2,
+                                                        ensure_ascii=False))
+        code, stdout, _, _, _ = cli(outcome, capsys)
+        assert code == 0 and text["narrative"] in stdout
+
+    @pytest.mark.parametrize("name, outcome, code, shown", OUTCOMES[2:], ids=IDS[2:])
+    def test_a_failures_line_has_null_text(self, name, outcome, code, shown, tmp_path,
+                                           monkeypatch):
+        lines, raw = _live_check_run(fakes.RecordingClient(outcome), tmp_path, monkeypatch)
+        assert lines[0]["code"] == code and lines[0]["text"] is None
+
+    def test_seconds_to_one_decimal_place(self, tmp_path, monkeypatch):
+        client = fakes.RecordingClient(fakes.reply([fakes.text_block(TEXT)]))
+        lines, raw = _live_check_run(client, tmp_path, monkeypatch,
+                                     ticks=[100.0, 112.34])
+        assert lines[0]["seconds"] == 12.3 and '"seconds": 12.3' in raw
+
+    def test_no_line_holds_a_request_id(self, tmp_path, monkeypatch):
+        reply = fakes.reply([fakes.text_block(TEXT)])
+        reply._request_id = "req_stand_in_0001"     # as the SDK's reply carries one
+        lines, raw = _live_check_run(fakes.RecordingClient(reply), tmp_path, monkeypatch)
+        assert "req_stand_in_0001" not in raw and "request_id" not in raw
+        assert not any("request" in key for key in lines[0])
+
+    def test_the_key_prefix_is_never_in_the_file(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "stand-in")
+        lines, raw = _live_check_run(
+            fakes.RecordingClient(fakes.reply([fakes.text_block(TEXT)])),
+            tmp_path, monkeypatch)
+        assert raw.count(KEY_PREFIX) == 0 and "stand-in" not in raw
+
+
+# =============================================================================
+# 9g.1: the short-output rule reads the words shown, not the output tokens
+# =============================================================================
+
+def _words(count):
+    """A triage narrative of exactly count words, with no figure in it."""
+    return " ".join(["steady"] * count)
+
+
+# (words, output tokens, short): the verdict's cases. On claude-sonnet-5-5
+# the output tokens include the thinking, so only the words can say short.
+SHORT_CASES = [(40, 1500, True), (300, 1500, False), (40, 100, True)]
+SHORT_IDS = ["40 words, 1,500 tokens", "300 words, 1,500 tokens", "40 words, 100 tokens"]
+
+
+def _short_reply(words, tokens):
+    return fakes.reply([fakes.thinking_block(), fakes.text_block(_words(words))],
+                       output_tokens=tokens)
+
+
+class Test9gShortOutput:
+    def test_the_floor_and_the_word_rule(self):
+        from src.step4_output_writer import (
+            LOW_WORD_FLOOR, is_short, triage_words, word_count,
+        )
+        assert LOW_WORD_FLOOR == 110
+        # A word is a whitespace-separated run with a letter or a digit in it
+        assert word_count("## SUMMARY\n- Marketing Spend of EUR 14,200 (+38.2%) -- ok") == 8
+        assert word_count("") == word_count(None) == 0
+        # The narrative plus each entry's headline, story and hypothesis;
+        # no other field counts
+        entry = {"account": "Not Counted Here", "priority": "HIGH",
+                 "headline": "three more words", "story": "", "hypothesis": None}
+        assert triage_words("Two words", [entry]) == 5
+        assert triage_words("Two words", None) == 2
+        assert is_short(_words(109), None) and not is_short(_words(110), None)
+        assert not is_short(_words(100), [{"story": _words(10)}])
+
+    @pytest.mark.parametrize("words, tokens, short", SHORT_CASES, ids=SHORT_IDS)
+    def test_the_shared_decision_reads_words(self, words, tokens, short):
+        from streamlit_app.lib.audit import build_audit_record
+        from src.step4_output_writer import is_short
+        assert is_short(_words(words), None) is short
+        # With no account flagged, only the words decide, whatever the tokens
+        eff = ({}, 2000, 3.5, 100)
+        record = build_audit_record([], eff, "sha256:a", "sha256:b", 1742, tokens,
+                                    "end_turn", narrative=_words(words))
+        assert record["requires_review"] is short
+
+    @pytest.mark.parametrize("words, tokens, short", SHORT_CASES, ids=SHORT_IDS)
+    def test_on_the_command_line(self, cli, capsys, words, tokens, short):
+        code, stdout, (line,), _, _ = cli(_short_reply(words, tokens), capsys)
+        assert code == 0
+        assert line["output_tokens"] == tokens
+        # Three accounts are flagged on the sample, so review is required, as
+        # it always was; the short warning and reason follow the words alone
+        assert line["requires_review"] is True
+        warned = "[WARN] Unusually short triage (40 words, under 110)."
+        reason = "Reason: the triage is unusually short (40 words, under 110)"
+        assert (warned in stdout) is short and (reason in stdout) is short
+        if not short:
+            assert "nusually short" not in stdout
+
+    @pytest.mark.parametrize("words, tokens, short", SHORT_CASES, ids=SHORT_IDS)
+    def test_on_the_page(self, monkeypatch, words, tokens, short):
+        import streamlit_app.lib.audit as audit
+        real, seen = audit.build_audit_record, []
+
+        def spy(*args, **kwargs):
+            seen.append((args, kwargs))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(audit, "build_audit_record", spy)
+        at, _ = _live(_short_reply(words, tokens), monkeypatch)
+        (row,) = at.session_state["scan_audit"]
+        assert row["tokens_out"] == tokens and row["requires_review"] is True
+        # The page gives the rule the triage it shows; with no account
+        # flagged, its record would be decided by the words alone
+        ((args, kwargs),) = seen
+        assert kwargs["narrative"] == _words(words) and kwargs["triage_json"] is None
+        assert real([], *args[1:], **kwargs)["requires_review"] is short
+
+    def test_the_stored_worked_example_is_as_today(self, example):
+        from config import ACCOUNT_THRESHOLDS, GLOBAL_THRESHOLD, MODIFIED_Z_CUTOFF, NEAR_ZERO
+        from src.step4_output_writer import is_short, triage_words, word_count
+        from streamlit_app.lib.audit import build_audit_record
+        # 504 words (384 in the narrative, 120 in the entries), well over the
+        # floor; its flagged accounts ask for review, as they did
+        assert word_count(example["narrative"]) == 384
+        assert triage_words(example["narrative"], example["triage"]) == 504
+        assert not is_short(example["narrative"], example["triage"])
+        eff = (ACCOUNT_THRESHOLDS, GLOBAL_THRESHOLD, MODIFIED_Z_CUTOFF, NEAR_ZERO)
+        args = ("sha256:a", "sha256:b", example["tokens_in"], example["tokens_out"],
+                example["stop_reason"])
+        kwargs = dict(narrative=example["narrative"], triage_json=example["triage"])
+        assert build_audit_record(example["flagged"], eff, *args, **kwargs)[
+            "requires_review"] is True
+        assert build_audit_record([], eff, *args, **kwargs)["requires_review"] is False
+
+    def test_the_stored_worked_example_on_the_page(self):
+        # The worked example tab shows the stored triage as it did: no short
+        # warning, and no run in the session audit
+        from streamlit.testing.v1 import AppTest
+        at = AppTest.from_file(str(HOME), default_timeout=180).run()
+        at.switch_page("views/close_scan.py").run()
+        assert not at.exception
+        shown = ([m.value for m in at.tabs[0].markdown]
+                 + [c.value for c in at.tabs[0].caption]
+                 + [w.value for w in at.tabs[0].warning])
+        assert not any("nusually short" in value for value in shown)
+        runs = at.session_state["scan_audit"] if "scan_audit" in at.session_state else []
+        assert runs == []
+
+
+# =============================================================================
+# 9g.3: the words that were no longer true
+# =============================================================================
+
+def _prose(path):
+    """A page's or README's words with adjacent string literals joined and
+    whitespace collapsed, so a phrase split across source lines is found."""
+    text = path.read_text(encoding="utf-8")
+    text = re.sub(r"[\"']\s*\n\s*[\"']", "", text)
+    return " ".join(text.split()).lower()
+
+
+class Test9gWords:
+    def test_no_page_or_readme_says_it_does_not_check_the_numbers(self):
+        places = [ROOT / "README.md"] + sorted(APP_DIR.rglob("*.py"))
+        found = [path.relative_to(ROOT).as_posix() for path in places
+                 if "does not check the numbers" in _prose(path)]
+        assert found == []
+
+    def test_how_its_built_says_words(self):
+        said = _prose(APP_DIR / "views" / "how_its_built.py")
+        assert ("set when accounts are flagged, or when the triage is suspiciously "
+                "short (under 110 words, counted in the narrative and the triage "
+                "entries shown). a reply cut off at the token limit is never "
+                "shown") in said
+        assert "truncated" not in said

@@ -20,23 +20,28 @@ AUDIT_KEY = "scan_audit"
 
 def build_audit_record(flagged, eff_thresholds, close_hash, history_hash,
                        tok_in, tok_out, stop_reason, *, model=None,
-                       figure_flags=None, input_files=None):
+                       figure_flags=None, input_files=None, narrative="",
+                       triage_json=None):
     """Build one audit record from the run's inputs and outputs.
 
     Step 9: model is the model that served the triage (None is config's
     MODEL), and the cost is estimated at its rates; figure_flags, the
     figure check's flags on the triage, go in as figure_check with
     checks_sha256; input_files is {path: SHA-256} of the inputs the run
-    read (None hashes the two input files)."""
+    read (None hashes the two input files).
+
+    Step 9g: narrative and triage_json are the triage shown; the short
+    rule (is_short, shared with the command line) reads their words, not
+    tok_out."""
     from config import EFFORT, MODEL
     from src import figures
-    from src.step4_output_writer import run_input_files
+    from src.step4_output_writer import is_short, run_input_files
     model = model or MODEL
     at, gt, zc, nz = eff_thresholds
     requires_review = (
         len(flagged) > 0
         or stop_reason == "max_tokens"
-        or (tok_out < 150 and stop_reason != "max_tokens")
+        or (is_short(narrative, triage_json) and stop_reason != "max_tokens")
     )
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -68,7 +73,8 @@ def build_audit_record(flagged, eff_thresholds, close_hash, history_hash,
 def record_run(flagged, eff_thresholds, close_hash, history_hash,
                tok_in, tok_out, stop_reason, **step9):
     """Record one triage run in the Streamlit session audit trail. step9 is
-    build_audit_record's model, figure_flags and input_files."""
+    build_audit_record's model, figure_flags, input_files, narrative and
+    triage_json."""
     import streamlit as st
     record = build_audit_record(
         flagged, eff_thresholds, close_hash, history_hash,

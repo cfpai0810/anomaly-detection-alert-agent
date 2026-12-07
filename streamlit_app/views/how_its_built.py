@@ -150,9 +150,10 @@ st.write(
     "directly as custom thresholds.\n"
     "- **Tokens and cost.** The input and output token counts and an "
     "estimated cost.\n"
-    "- **Requires-review flag.** Set when accounts are flagged, when "
-    "the model's response was truncated, or when the output is "
-    "suspiciously short.")
+    "- **Requires-review flag.** Set when accounts are flagged, or when "
+    "the triage is suspiciously short (under 110 words, counted in the "
+    "narrative and the triage entries shown). A reply cut off at the token "
+    "limit is never shown: the run stops with one plain line.")
 
 st.markdown("---")
 

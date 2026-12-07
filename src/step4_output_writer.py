@@ -129,6 +129,37 @@ def triage_text(narrative, triage_json):
         list(triage_json or []), indent=2, ensure_ascii=False))
 
 
+# Below this many words a triage is suspiciously short (Step 9g). The rule
+# reads the words shown, not the output tokens: on the model in config.py
+# the output tokens include its thinking, so a short triage written after
+# long thinking would pass a token floor. 110 words is three quarters of
+# the 150-token floor used before, rounded to ten.
+LOW_WORD_FLOOR = 110
+
+
+def word_count(text):
+    """The words in a text as shown (Step 9g): each run of characters between
+    whitespace that holds at least one letter or digit. A bullet, a rule or a
+    heading's # marks are not words; "EUR", "14,200" and "(+38.2%)" are."""
+    return sum(1 for word in (text or "").split()
+               if any(char.isalnum() for char in word))
+
+
+def triage_words(narrative, triage_json):
+    """The words a triage shows (Step 9g): the narrative's, plus each triage
+    entry's headline, story and hypothesis (figures.TRIAGE_FIELDS), the
+    texts the figure check reads."""
+    return word_count(narrative) + sum(
+        word_count(str(entry.get(field) or ""))
+        for entry in (triage_json or []) for field in figures.TRIAGE_FIELDS)
+
+
+def is_short(narrative, triage_json, floor=LOW_WORD_FLOOR):
+    """The short-output rule, shared by the command line, the audit line and
+    the page's session audit (Step 9g): fewer than floor words shown."""
+    return triage_words(narrative, triage_json) < floor
+
+
 def box_text(figure_flags):
     """The figure check's flags as the command line and the text file show
     them, after the triage (Step 9b)."""
@@ -202,6 +233,11 @@ def write_output(triage, flagged, flags, tok_in, tok_out, stop_reason, *,
     input_files ({path: SHA-256}; None hashes the two input files) and the
     triage's own SHA-256 (triage_sha256, of the narrative and triage_json)
     go in the audit line too.
+
+    Step 9g: requires_review reads the triage's words (is_short), not
+    tok_out. A reply cut off at the token limit never reaches here: the
+    model call ends it as reply_cut_off and nothing is written; the
+    max_tokens branch is kept as it was.
     """
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     now     = datetime.now(timezone.utc)
@@ -237,7 +273,7 @@ def write_output(triage, flagged, flags, tok_in, tok_out, stop_reason, *,
         len(flagged) > 0
         or len(flags) > 0
         or stop_reason == "max_tokens"
-        or (tok_out < 150 and stop_reason != "max_tokens")
+        or (is_short(triage, triage_json) and stop_reason != "max_tokens")
     )
 
     audit = {
@@ -274,6 +310,9 @@ def write_output(triage, flagged, flags, tok_in, tok_out, stop_reason, *,
     print("     Close hash:   {}...".format(close_hash[:30]))
     print("     History hash: {}...".format(history_hash[:30]))
     print("     Requires human review: {}".format(requires_review))
+    if is_short(triage, triage_json):
+        print("     Reason: the triage is unusually short ({} words, under "
+              "{})".format(triage_words(triage, triage_json), LOW_WORD_FLOOR))
     return out_path, audit
 
 

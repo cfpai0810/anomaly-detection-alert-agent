@@ -729,7 +729,8 @@ with tab_live:
                         file_sha256(HISTORY_FILE),
                         tok_in, tok_out, stop_reason,
                         model=reply.costed_model, figure_flags=figure_flags,
-                        input_files=input_files,
+                        input_files=input_files, narrative=narrative,
+                        triage_json=triage_json,
                     )
                     # The run's number in the session audit list, and the
                     # thresholds it was run at, for the Sign-off section

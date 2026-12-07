@@ -1098,14 +1098,20 @@ class TestGovernanceAndExample:
         assert record["requires_review"] is True
 
     def test_audit_requires_review_short_output(self):
-        """requires_review is True when output is suspiciously short."""
+        """requires_review is True when the triage shown is suspiciously
+        short in words (Step 9g), whatever the output tokens."""
         from streamlit_app.lib.audit import build_audit_record
         eff = ({}, GLOBAL_THRESHOLD, MODIFIED_Z_CUTOFF, NEAR_ZERO)
         record = build_audit_record(
             [], eff,
             "sha256:abc", "sha256:def",
-            500, 50, "end_turn")
+            500, 1500, "end_turn", narrative=" ".join(["steady"] * 50))
         assert record["requires_review"] is True
+        record = build_audit_record(
+            [], eff,
+            "sha256:abc", "sha256:def",
+            500, 50, "end_turn", narrative=" ".join(["steady"] * 300))
+        assert record["requires_review"] is False
 
     def test_example_loads_three_flagged(self):
         """Example loads with three flagged accounts at default thresholds."""

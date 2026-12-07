@@ -25,6 +25,7 @@ from config import (
     BENCHMARKS, BENCHMARK_MEANING, CURRENCY_CODE,
 )
 from src.model_call import call_model, text_of
+from src.step4_output_writer import LOW_WORD_FLOOR, is_short, triage_words
 from streamlit_app.lib.cost import estimate_cost
 
 
@@ -191,8 +192,14 @@ def call_claude(system_prompt, user_prompt, client=None):
     result = call_model(client, system=system_prompt, user=user_prompt)
     text_of(result)             # the text, or ModelCallFailed with the code
 
-    if result.output_tokens < 150:
-        print("[WARN] Unusually short output ({} tokens).".format(result.output_tokens))
+    # The short-output rule reads the words shown, not the output tokens,
+    # which on the model in config.py include the thinking (Step 9g): the
+    # narrative and each triage entry, the shared rule
+    narrative = strip_json_block(result.text)
+    triage_json = parse_triage_json(result.text)
+    if is_short(narrative, triage_json):
+        print("[WARN] Unusually short triage ({} words, under {}).".format(
+            triage_words(narrative, triage_json), LOW_WORD_FLOOR))
 
     # Costed in US dollars at the rates of the model that served the call
     cost_usd = estimate_cost(result.input_tokens, result.output_tokens,
