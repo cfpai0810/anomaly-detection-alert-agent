@@ -18,6 +18,8 @@ if str(ROOT) not in sys.path:
 
 from streamlit_app.lib.theme import inject_css, header_html
 from streamlit_app.lib.key_gate import render_key_gate
+from streamlit_app.lib.cost import live_check_sentence
+from config import LIVE_CHECK
 
 
 def _home_page():
@@ -95,11 +97,8 @@ def _home_page():
             "shown once, so copy it when it is created. Paste it into the "
             "sidebar here to run a live analysis.")
         st.write(
-            "What it costs. Each run makes one short call to Claude Sonnet "
-            "to triage the flagged anomalies. At Sonnet's current rate of "
-            "about three US dollars per million input tokens and fifteen per "
-            "million output tokens, one triage costs about 1.8 US cents: the "
-            "worked example's run used 1,191 input and 930 output tokens.")
+            "What it costs. Each run makes one call to Claude Sonnet to "
+            "triage the flagged anomalies. " + live_check_sentence(LIVE_CHECK))
         st.caption(
             "Your key is used only for your session and is not stored by "
             "this site. On the web the data stays sample-only; to work on "

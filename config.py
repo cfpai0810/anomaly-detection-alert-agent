@@ -39,6 +39,20 @@ MODEL_RATES_USD_PER_MTOK = {
 # for the euro figure, clearly labelled as such wherever shown.
 ASSUMED_USD_PER_EUR = 1.08
 
+# The owner's live check (Step 9h): what one run on the sample measured on
+# 7 December 2026 (one call, the June triage), served by claude-sonnet-5-5
+# at effort medium, from the live check's results file. The output tokens
+# include the thinking. Every cost or time sentence on a page is built
+# from it and the rates above (streamlit_app/lib/cost.py); none is typed
+# by hand.
+LIVE_CHECK = {
+    "date": "7 December 2026",
+    "model": "claude-sonnet-5-5",
+    "input_tokens": 1649,
+    "output_tokens": 1270,
+    "seconds": 9.6,
+}
+
 # The currency the tool DISPLAYS data figures in. Separate from the API cost
 # estimate, which reports the Anthropic bill in EUR and USD.
 CURRENCY_CODE = "EUR"

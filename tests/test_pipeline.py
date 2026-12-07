@@ -2220,7 +2220,10 @@ class TestStep5Look:
         explainer = at.main.expander
         assert [e.label for e in explainer] == ["Using your own API key"]
         assert explainer[0].proto.expanded is False
-        assert any("1.8 US cents" in m.value and "1,191 input and 930 output" in m.value
+        # Step 9h: they are the sentence built from the measured run
+        from config import LIVE_CHECK
+        from streamlit_app.lib.cost import live_check_sentence
+        assert any(live_check_sentence(LIVE_CHECK) in m.value
                    for m in explainer[0].markdown)
         assert at.main.caption[-1].value == (
             "Sample data only: Valencia Operations is a fictional company. "
