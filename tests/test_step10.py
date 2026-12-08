@@ -1,0 +1,168 @@
+"""Step 10 on Project 3, line by line (the brief's section 6).
+
+10a  no new arithmetic: the rule in the system prompt; each benchmark line
+     gives the benchmark's own value before its variance.
+
+No test reaches the network or needs a key: a fake client plays the model.
+"""
+
+import hashlib
+import json
+
+import pytest
+
+from tests import step9_fakes as fakes
+from tests.test_step9 import (  # noqa: F401  (fixtures and helpers)
+    EXAMPLE_FLAGS, NARRATIVE, ROOT, SAMPLE_TRIAGE, TEXT, TRIAGE, _flags_of, _live,
+    _live_check, _live_check_run, _page, _sample_run, _stand_in_key_accepted,
+    checked, cli, example,
+)
+
+# The rule, word for word (the brief's section 3)
+RULE = ("Use only the figures given. Do not work out any new figure: no totals, "
+        "shares, averages, differences, growth rates or what-ifs of your own. If a "
+        "figure you want is not given, make the point without a number.")
+
+# Each flagged account's block, exactly, for the sample (June 2026)
+MEANING = {"prior": "flux and error check versus last month actual",
+           "budget": "performance versus plan",
+           "forecast": "drift versus latest expectation"}
+BLOCKS = {
+    "Marketing Spend": [
+        "ACCOUNT: Marketing Spend (actual EUR 143,000)",
+        "  vs prior ({}): last month EUR 96,000, +47,000, +49.0%  "
+        "[MATERIAL: pct+floor]".format(MEANING["prior"]),
+        "  vs budget ({}): budget EUR 98,000, +45,000, +45.9%  "
+        "[MATERIAL: pct+floor]".format(MEANING["budget"]),
+        "  vs forecast ({}): forecast EUR 99,000, +44,000, +44.4%  "
+        "[MATERIAL: pct+floor]".format(MEANING["forecast"]),
+    ],
+    "IT Infrastructure": [
+        "ACCOUNT: IT Infrastructure (actual EUR 51,000)",
+        "  vs prior ({}): last month EUR 45,000, +6,000, +13.3%".format(MEANING["prior"]),
+        "  vs budget ({}): budget EUR 45,000, +6,000, +13.3%".format(MEANING["budget"]),
+        "  vs forecast ({}): forecast EUR 45,000, +6,000, +13.3%".format(
+            MEANING["forecast"]),
+    ],
+    "Travel & Ent": [
+        "ACCOUNT: Travel & Ent (actual EUR 31,000)",
+        "  vs prior ({}): last month EUR 16,000, +15,000, +93.8%  "
+        "[MATERIAL: pct+floor]".format(MEANING["prior"]),
+        "  vs budget ({}): budget EUR 18,000, +13,000, +72.2%  "
+        "[MATERIAL: pct+floor]".format(MEANING["budget"]),
+        "  vs forecast ({}): forecast EUR 15,000, +16,000, +106.7%  "
+        "[MATERIAL: pct+floor]".format(MEANING["forecast"]),
+    ],
+}
+# Each benchmark's value, as section 3 gives it
+VALUES = {"Marketing Spend": (96000, 98000, 99000),
+          "IT Infrastructure": (45000, 45000, 45000),
+          "Travel & Ent": (16000, 18000, 15000)}
+
+NOT_IN_FORM = "The triage reply was not in the expected form. Nothing was written."
+HALF = ("A figure that falls exactly on a half is also accepted as the prompt rounds it, "
+        "so at that half a written value with more places than the prompt shows can pass.")
+# The stored example, byte for byte as on main
+SAMPLE_TRIAGE_SHA256 = "f64e0f09d16598fb5657fdcb5a182b968866e7b1915b23aea309f448ca3880c5"
+
+
+def _prompt(flagged=None):
+    from config import CLOSE_PERIOD, DEFAULT_ENTITY
+    from src.step3_triage_agent import build_prompt
+    if flagged is None:
+        flagged, _ = _sample_run()
+    return build_prompt(flagged, DEFAULT_ENTITY, CLOSE_PERIOD)
+
+
+def _reply_with(triage):
+    """The live triage's narrative with the triage list given."""
+    return fakes.reply([fakes.text_block(
+        NARRATIVE + "\n\n```json\n" + json.dumps({"triage": triage}) + "\n```")])
+
+
+# =============================================================================
+# 10a: no new arithmetic
+# =============================================================================
+
+class Test10aTheRule:
+    def test_line1_the_rule_once(self):
+        from src.step3_triage_agent import NO_NEW_ARITHMETIC
+        assert NO_NEW_ARITHMETIC == RULE
+        system, _ = _prompt()
+        assert system.count(RULE) == 1
+
+    def test_line1_on_the_command_line_and_the_page(self, cli, capsys, monkeypatch):
+        outcome = fakes.reply([fakes.text_block(TEXT)])
+        code, _, _, client, _ = cli(outcome, capsys)
+        assert code == 0
+        _, page_client = _live(outcome, monkeypatch)
+        for request in (client.requests[0], page_client.requests[0]):
+            assert request["system"].count(RULE) == 1
+        assert client.requests[0]["messages"] == page_client.requests[0]["messages"]
+
+
+class Test10aEachBenchmarksValue:
+    def test_line4_each_benchmark_line_holds_its_value(self):
+        _, user = _prompt()
+        lines = user.splitlines()
+        for account, block in BLOCKS.items():
+            start = lines.index(block[0])
+            assert lines[start:start + 4] == block, account
+
+    def test_line4_the_values_are_the_closes(self):
+        from config import BENCHMARKS
+        flagged, _ = _sample_run()
+        values = {f["account"]: tuple(f["comparisons"][b]["benchmark_value"]
+                                      for b in BENCHMARKS) for f in flagged}
+        assert values == VALUES
+
+    def test_line4_a_near_zero_base_still_shows_its_value(self):
+        from config import CLOSE_FILE, HISTORY_FILE
+        from src.step1_data_loader import load_close, load_history
+        from src.step2_detection_engine import detect_anomalies
+        close_df, history = load_close(CLOSE_FILE), load_history(HISTORY_FILE)
+        close_df.loc[close_df["account"] == "Marketing Spend", "prior"] = 500
+        flagged, _ = detect_anomalies(close_df, history)
+        _, user = _prompt(flagged)
+        shown = ("  vs prior ({}): last month EUR 500, +142,500, n/a (near-zero base)"
+                 .format(MEANING["prior"]))
+        assert len([line for line in user.splitlines() if line.startswith(shown)]) == 1
+
+
+class Test10aTheFigureList:
+    def test_line6_every_new_number_gives_no_flag(self):
+        text = " ".join(
+            "{} was EUR {:,} last month, against a budget of EUR {:,} and a forecast "
+            "of EUR {:,}.".format(account, *values) for account, values in VALUES.items())
+        assert _flags_of(text, []) == []
+        # And the prompt's own blocks, read as a text
+        blocks = "\n".join(line.strip() + "." for block in BLOCKS.values()
+                           for line in block)
+        assert _flags_of(blocks, []) == []
+
+    def test_line6_a_wrong_benchmark_value_is_still_flagged(self):
+        assert _flags_of("Marketing Spend had a budget of EUR 97,000.", []) == [
+            ("numeric", "EUR 97,000", "Marketing Spend")]
+
+    def test_line7_the_stored_example_is_checked_as_before(self, example):
+        captured = json.loads(SAMPLE_TRIAGE.read_text(encoding="utf-8"))
+        assert _flags_of(captured["narrative"], captured["triage"]) == EXAMPLE_FLAGS == []
+        assert example["figure_flags"] == []
+
+    def test_line7_the_stored_example_is_byte_for_byte(self):
+        assert hashlib.sha256(SAMPLE_TRIAGE.read_bytes()).hexdigest() == SAMPLE_TRIAGE_SHA256
+
+
+# =============================================================================
+# Everything
+# =============================================================================
+
+class TestEverything:
+    def test_line19_the_check_is_unchanged(self):
+        from src.hashing import file_sha256
+        assert file_sha256(ROOT / "src" / "checks.py") == (
+            "cf4b2daa5505a420fd572e3c0780b1545396509b94f126d0f49a1d37d5428aba")
+
+    def test_line20_no_key_prefix_in_this_file(self):
+        prefix = "-".join(("sk", "ant"))
+        assert prefix not in (ROOT / "tests" / "test_step10.py").read_text(encoding="utf-8")

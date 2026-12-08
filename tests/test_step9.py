@@ -1117,7 +1117,7 @@ class Test9hFiguresAsThePromptWritesThem:
         flagged, _ = _half_close()
         _, prompt = build_prompt(flagged, "Valencia Operations", "2026-06")
         assert "ACCOUNT: Marketing Spend (actual EUR 143,000)" in prompt
-        assert "vs budget (" in prompt and "): +45,000, " in prompt
+        assert "vs budget (" in prompt and ": budget EUR 98,000, +45,000, " in prompt
 
     def test_a_figure_written_as_the_prompt_writes_it_gives_no_flag(self):
         from src import figures

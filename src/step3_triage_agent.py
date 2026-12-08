@@ -8,6 +8,10 @@
 #   - parse_triage_json():   extract structured triage data from the response
 #   - strip_json_block():    remove the JSON block so the narrative is clean
 #
+# Step 10a: the system prompt gains the rule against new arithmetic, and each
+# benchmark line gives the benchmark's own value before its variance, so the
+# model never works one out from the actual and the variance.
+#
 # The agent triages the anomalies Python detected: ranks them, judges timing
 # versus permanent, hypothesises a cause. It returns BOTH a narrative (for
 # the human to read) AND a structured JSON block (for the CSV artefact).
@@ -27,6 +31,16 @@ from config import (
 from src.model_call import call_model, text_of
 from src.step4_output_writer import LOW_WORD_FLOOR, is_short, triage_words
 from streamlit_app.lib.cost import estimate_cost
+
+
+# The rule every system prompt gains (Step 10a), word for word, once
+NO_NEW_ARITHMETIC = (
+    "Use only the figures given. Do not work out any new figure: no totals, "
+    "shares, averages, differences, growth rates or what-ifs of your own. If a "
+    "figure you want is not given, make the point without a number.")
+
+# What each benchmark's value is called on its line (Step 10a)
+BENCHMARK_NAME = {"prior": "last month", "budget": "budget", "forecast": "forecast"}
 
 
 def _default_client():
@@ -74,6 +88,7 @@ def build_prompt(flagged, entity, close_period):
         "even if you think it is a false positive. If you believe it is "
         "noise, keep it on the list and mark it LOW with your reasoning.\n"
         "- Never invent numbers. Use only the figures provided.\n"
+        "- " + NO_NEW_ARITHMETIC + "\n"
         "- Your hypotheses are suggestions for a human to verify, not "
         "conclusions. Phrase them as such.\n"
         "- Keep each hypothesis to one concise clause, under 15 words. "
@@ -123,8 +138,9 @@ def build_prompt(flagged, entity, close_period):
             else:
                 pct_str = "n/a (near-zero base)"
             mark = "  [MATERIAL: {}]".format(c["reason"]) if c["material"] else ""
-            lines.append("  vs {} ({}): {:+,.0f}, {}{}".format(
-                bench, BENCHMARK_MEANING[bench], c["dollar"], pct_str, mark))
+            lines.append("  vs {} ({}): {} {} {:,.0f}, {:+,.0f}, {}{}".format(
+                bench, BENCHMARK_MEANING[bench], BENCHMARK_NAME[bench],
+                CURRENCY_CODE, c["benchmark_value"], c["dollar"], pct_str, mark))
         vol = f["volatility"]
         if isinstance(f["modified_z"], float):
             vol += " (modified z-score {:+.2f})".format(f["modified_z"])
