@@ -189,6 +189,76 @@ class Test10cATriageEntryNotAnObject:
         assert triage_in_form(None) and triage_in_form([]) and triage_in_form(TRIAGE)
 
 
+def _reply_json(raw):
+    """The live triage's narrative with the JSON block given, as written."""
+    return fakes.reply([fakes.text_block(NARRATIVE + "\n\n```json\n" + raw + "\n```")])
+
+
+# A reply whose JSON is not an object holding "triage" (the coordinator's
+# request, 8 Dec), and the triage-entry cases of line 13
+NOT_AN_OBJECT = {
+    "a top-level list": json.dumps(TRIAGE),
+    "a top-level string": json.dumps("Marketing Spend is HIGH"),
+    "a top-level number": "3",
+    "a top-level null": "null",
+}
+NOT_IN_FORM_REPLIES = {
+    **NOT_AN_OBJECT,
+    "a bare-string entry": json.dumps({"triage": ["Marketing Spend is HIGH"]}),
+    "a string, not a list": json.dumps({"triage": "Marketing Spend is HIGH"}),
+}
+
+
+class Test10cATriageNotInFormOnEveryPath:
+    """Line 13, every path: the command line, the page and the live check."""
+
+    @pytest.mark.parametrize("raw", list(NOT_AN_OBJECT.values()), ids=list(NOT_AN_OBJECT))
+    def test_line13_not_an_object_on_the_command_line(self, raw, cli, capsys):
+        code, stdout, lines, _, texts = cli(_reply_json(raw), capsys)
+        assert code == 1
+        assert stdout.rstrip().endswith("[ERROR] " + NOT_IN_FORM)
+        assert "Traceback" not in stdout and "AttributeError" not in stdout
+        assert lines == [] and texts == []
+
+    @pytest.mark.parametrize("raw", list(NOT_IN_FORM_REPLIES.values()),
+                             ids=list(NOT_IN_FORM_REPLIES))
+    def test_line13_not_in_form_on_the_page(self, raw, monkeypatch):
+        at, _ = _live(_reply_json(raw), monkeypatch)
+        assert [e.value for e in at.error] == [
+            "Something went wrong running that request. Please try again."]
+        assert "triage_state" not in at.session_state
+
+    @pytest.mark.parametrize("raw", list(NOT_IN_FORM_REPLIES.values()),
+                             ids=list(NOT_IN_FORM_REPLIES))
+    def test_line13_not_in_form_in_the_live_check(self, raw, tmp_path, monkeypatch):
+        client = fakes.RecordingClient(_reply_json(raw))
+        lines, raw_file = _live_check_run(client, tmp_path, monkeypatch)
+        assert len(lines) == 1
+        line = lines[0]
+        assert line["code"] == "triage_not_in_form"
+        assert line["flags"] is None and line["text"] is None
+        assert "\"text\": null" in raw_file
+        assert line["stop_reason"] == "end_turn" and line["call"] == "triage"
+
+    def test_line13_the_live_check_reads_a_triage_in_form(self, tmp_path, monkeypatch):
+        client = fakes.RecordingClient(_reply_json(json.dumps({"triage": TRIAGE})))
+        lines, _ = _live_check_run(client, tmp_path, monkeypatch)
+        assert lines[0]["code"] is None and lines[0]["text"]["triage"] == TRIAGE
+
+    def test_line13_the_parse(self):
+        from src.step3_triage_agent import (
+            TRIAGE_NOT_IN_FORM_CODE, TriageNotInForm, parse_triage_json,
+        )
+        assert TRIAGE_NOT_IN_FORM_CODE == "triage_not_in_form"
+        for raw in NOT_AN_OBJECT.values():
+            with pytest.raises(TriageNotInForm):
+                parse_triage_json("```json\n" + raw + "\n```")
+        # An object with no "triage" and no JSON block read as before: None
+        assert parse_triage_json("```json\n{\"other\": 1}\n```") is None
+        assert parse_triage_json("No block here.") is None
+        assert parse_triage_json("```json\n{not json\n```") is None
+
+
 class Test10cCarriedItems:
     def test_line12_the_exact_half_sentence(self):
         readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())

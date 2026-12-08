@@ -13,7 +13,10 @@ failure code if any, the figure check's flags on the triage (its narrative
 and each triage entry), the input files' SHA-256, the text (exactly the
 triage the app would show, as {"narrative": ..., "triage": [...]}: the
 narrative and each triage entry as parsed; or null for a failure) and the
-seconds the call took, to one decimal place (Step 9g). It writes no key, no request id and
+seconds the call took, to one decimal place (Step 9g). A reply whose
+triage is not in form (as the command line stops on it, Step 10c) is
+written as a failure is: the code "triage_not_in_form", no flags and no
+text. It writes no key, no request id and
 no model text beyond what the app itself shows (a flag quotes the words it
 flags, as the app's box does). It writes nothing else, anywhere: no triage
 file, no PDF, no CSV and no audit line.
@@ -90,16 +93,17 @@ def build_client():
     return anthropic.Anthropic(api_key=key, base_url=API_URL, max_retries=0)
 
 
-def _line(call, result, flags, input_files, text, seconds) -> dict:
+def _line(call, result, flags, input_files, text, seconds, code=None) -> dict:
     """One call's line: text is what the app shows for it (None for a
-    failure), seconds the call's elapsed time."""
+    failure), seconds the call's elapsed time; code, when given, is the
+    failure the app found in a reply the API gave (Step 10c)."""
     from src import figures
     return {
         "app": APP, "call": call,
         "model_asked": result.model, "model_served": result.served_by,
         "stop_reason": result.stop_reason, "effort": result.effort,
         "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
-        "code": result.code,
+        "code": code or result.code,
         "flags": None if flags is None else figures.flag_records(flags),
         "input_files": input_files,
         "text": text,
@@ -115,7 +119,8 @@ def run(client, out: Path) -> list[dict]:
     from src.step1_data_loader import load_close, load_history
     from src.step2_detection_engine import detect_anomalies
     from src.step3_triage_agent import (
-        build_prompt, parse_triage_json, strip_json_block,
+        TRIAGE_NOT_IN_FORM_CODE, TriageNotInForm, build_prompt, parse_triage_json,
+        strip_json_block, triage_in_form,
     )
     from src.step4_output_writer import run_input_files
 
@@ -127,15 +132,23 @@ def run(client, out: Path) -> list[dict]:
     started = time.monotonic()
     result = call_model(client, system=system_prompt, user=user_prompt)
     seconds = time.monotonic() - started
-    figure_flags = text = None
+    figure_flags = text = code = None
     if result.ok:
-        # The triage as shown: the narrative and each triage entry
-        text = {"narrative": strip_json_block(result.text),
-                "triage": parse_triage_json(result.text)}
-        figure_flags = figures.check_triage(
-            text["narrative"], text["triage"],
-            figures.build(close_df, history, n_flagged=len(flagged)))
-    line = _line("triage", result, figure_flags, input_files, text, seconds)
+        # The triage as shown: the narrative and each triage entry; or, for
+        # a triage not in form, which the app would not show, its code
+        try:
+            triage = parse_triage_json(result.text)
+            in_form = triage_in_form(triage)
+        except TriageNotInForm:
+            in_form = False
+        if not in_form:
+            code = TRIAGE_NOT_IN_FORM_CODE
+        else:
+            text = {"narrative": strip_json_block(result.text), "triage": triage}
+            figure_flags = figures.check_triage(
+                text["narrative"], text["triage"],
+                figures.build(close_df, history, n_flagged=len(flagged)))
+    line = _line("triage", result, figure_flags, input_files, text, seconds, code)
     with open(out, "a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(line) + "\n")
     return [line]

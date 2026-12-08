@@ -11,8 +11,10 @@
 # Step 10a: the system prompt gains the rule against new arithmetic, and each
 # benchmark line gives the benchmark's own value before its variance, so the
 # model never works one out from the actual and the variance. Step 10c: a
-# triage entry that is not an object ends the command line with one plain
-# line, and nothing is written.
+# triage not in form (its JSON not an object, its triage not a list, or an
+# entry not an object) ends the command line with one plain line, and
+# nothing is written; the page shows its message, and the live check writes
+# the call's line with the code "triage_not_in_form".
 #
 # The agent triages the anomalies Python detected: ranks them, judges timing
 # versus permanent, hypothesises a cause. It returns BOTH a narrative (for
@@ -44,14 +46,16 @@ NO_NEW_ARITHMETIC = (
 # What each benchmark's value is called on its line (Step 10a)
 BENCHMARK_NAME = {"prior": "last month", "budget": "budget", "forecast": "forecast"}
 
-# A triage reply whose entries are not objects (Step 10c)
+# A triage reply not in form (Step 10c): its line, and the live check's code
 TRIAGE_NOT_IN_FORM = ("The triage reply was not in the expected form. "
                       "Nothing was written.")
+TRIAGE_NOT_IN_FORM_CODE = "triage_not_in_form"
 
 
 class TriageNotInForm(RuntimeError):
-    """A triage whose JSON is not a list of objects. Its text is the one
-    plain line; on the page it is a failure like any other."""
+    """A triage whose JSON is not an object, or whose triage is not a list of
+    objects. Its text is the one plain line; on the page it is a failure
+    like any other."""
 
     def __init__(self):
         super().__init__(TRIAGE_NOT_IN_FORM)
@@ -194,7 +198,9 @@ def parse_triage_json(response_text):
     Extract the structured triage list from the response. Looks for a
     fenced json block first, then a bare object as a fallback. Returns the
     list of triage dicts, or None if not found or invalid, so the pipeline
-    degrades gracefully rather than crashing.
+    degrades gracefully rather than crashing. JSON that is read but is not
+    an object (a list, a string, a number, null) raises TriageNotInForm
+    (Step 10c); an object with no "triage" gives None, as before.
     """
     match = re.search(r'```json\s*(.*?)\s*```', response_text, re.DOTALL)
     if not match:
@@ -204,9 +210,11 @@ def parse_triage_json(response_text):
     raw = match.group(1)
     try:
         data = json.loads(raw)
-        return data.get("triage", None)
     except json.JSONDecodeError:
         return None
+    if not isinstance(data, dict):
+        raise TriageNotInForm()
+    return data.get("triage", None)
 
 
 def strip_json_block(response_text):

@@ -1,6 +1,6 @@
 {
   "written_by": "tests/conftest.py, after a full, passing run of the whole suite",
-  "total": 648,
+  "total": 666,
   "by_file": {
     "tests/test_checks.py": 221,
     "tests/test_counts.py": 15,
@@ -8,7 +8,7 @@
     "tests/test_hashing.py": 3,
     "tests/test_pipeline.py": 249,
     "tests/test_signoff.py": 9,
-    "tests/test_step10.py": 23,
+    "tests/test_step10.py": 41,
     "tests/test_step9.py": 114
   },
   "by_class": {
@@ -16,6 +16,7 @@
     "Test10aTheFigureList": 4,
     "Test10aTheRule": 2,
     "Test10cATriageEntryNotAnObject": 6,
+    "Test10cATriageNotInFormOnEveryPath": 18,
     "Test10cCarriedItems": 4,
     "Test10dTheLiveCheck": 2,
     "Test9aTheModel": 32,
