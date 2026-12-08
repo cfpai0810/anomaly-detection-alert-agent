@@ -236,8 +236,8 @@ def write_output(triage, flagged, flags, tok_in, tok_out, stop_reason, *,
 
     Step 9g: requires_review reads the triage's words (is_short), not
     tok_out. A reply cut off at the token limit never reaches here: the
-    model call ends it as reply_cut_off and nothing is written; the
-    max_tokens branch is kept as it was.
+    model call ends it as reply_cut_off and nothing is written, so the stop
+    reason is no reason here (Step 10c).
     """
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     now     = datetime.now(timezone.utc)
@@ -272,8 +272,7 @@ def write_output(triage, flagged, flags, tok_in, tok_out, stop_reason, *,
     requires_review = (
         len(flagged) > 0
         or len(flags) > 0
-        or stop_reason == "max_tokens"
-        or (is_short(triage, triage_json) and stop_reason != "max_tokens")
+        or is_short(triage, triage_json)
     )
 
     audit = {

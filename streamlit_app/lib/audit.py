@@ -32,7 +32,10 @@ def build_audit_record(flagged, eff_thresholds, close_hash, history_hash,
 
     Step 9g: narrative and triage_json are the triage shown; the short
     rule (is_short, shared with the command line) reads their words, not
-    tok_out."""
+    tok_out.
+
+    Step 10c: a reply cut off at the token limit never reaches here (the
+    model call ends it as reply_cut_off), so the stop reason is no reason."""
     from config import EFFORT, MODEL
     from src import figures
     from src.step4_output_writer import is_short, run_input_files
@@ -40,8 +43,7 @@ def build_audit_record(flagged, eff_thresholds, close_hash, history_hash,
     at, gt, zc, nz = eff_thresholds
     requires_review = (
         len(flagged) > 0
-        or stop_reason == "max_tokens"
-        or (is_short(narrative, triage_json) and stop_reason != "max_tokens")
+        or is_short(narrative, triage_json)
     )
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),

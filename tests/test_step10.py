@@ -1,7 +1,10 @@
 """Step 10 on Project 3, line by line (the brief's section 6).
 
 10a  no new arithmetic: the rule in the system prompt; each benchmark line
-     gives the benchmark's own value before its variance.
+     gives the benchmark's own value before its variance;
+10c  Step 9's carried items: a triage entry that is not an object, the
+     max-tokens code gone, the exact-half sentence, the README's rates held
+     to config.py.
 
 No test reaches the network or needs a key: a fake client plays the model.
 """
@@ -151,6 +154,87 @@ class Test10aTheFigureList:
 
     def test_line7_the_stored_example_is_byte_for_byte(self):
         assert hashlib.sha256(SAMPLE_TRIAGE.read_bytes()).hexdigest() == SAMPLE_TRIAGE_SHA256
+
+
+# =============================================================================
+# 10c: carried items
+# =============================================================================
+
+class Test10cATriageEntryNotAnObject:
+    @pytest.mark.parametrize("triage", [
+        ["Marketing Spend is HIGH"],
+        [TRIAGE[0], "IT Infrastructure is MEDIUM"],
+        "Marketing Spend is HIGH",
+        {"account": "Marketing Spend"},
+    ], ids=["a bare string", "an object then a string", "a string, not a list",
+            "an object, not a list"])
+    def test_line13_the_command_line_gives_the_plain_line(self, triage, cli, capsys):
+        code, stdout, lines, _, texts = cli(_reply_with(triage), capsys)
+        assert code == 1
+        assert stdout.rstrip().endswith("[ERROR] " + NOT_IN_FORM)
+        assert "Traceback" not in stdout and "AttributeError" not in stdout
+        assert lines == [] and texts == []
+
+    def test_line13_the_page_keeps_its_message(self, monkeypatch):
+        at, _ = _live(_reply_with(["Marketing Spend is HIGH"]), monkeypatch)
+        assert [e.value for e in at.error] == [
+            "Something went wrong running that request. Please try again."]
+        assert "triage_state" not in at.session_state
+
+    def test_line13_a_triage_in_form_is_read_as_before(self, cli, capsys):
+        code, _, lines, _, _ = cli(_reply_with(TRIAGE), capsys)
+        assert code == 0 and len(lines) == 1
+        from src.step3_triage_agent import triage_in_form
+        assert triage_in_form(None) and triage_in_form([]) and triage_in_form(TRIAGE)
+
+
+class Test10cCarriedItems:
+    def test_line12_the_exact_half_sentence(self):
+        readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+        assert readme.count(HALF) == 1
+        from streamlit.testing.v1 import AppTest
+        at = AppTest.from_file(str(ROOT / "streamlit_app" / "views" / "how_its_built.py"),
+                               default_timeout=180).run()
+        assert not at.exception
+        assert [m.value for m in at.markdown].count("- " + HALF) == 1
+
+    def test_line14_no_truncated_review_reason(self, tmp_path, monkeypatch):
+        for path in ("src/step4_output_writer.py", "streamlit_app/lib/audit.py",
+                     "streamlit_app/views/close_scan.py", "main.py"):
+            source = (ROOT / path).read_text(encoding="utf-8")
+            assert "truncated" not in source.lower(), path
+            assert "Consider raising MAX_TOKENS" not in source
+            assert '"max_tokens"' not in source, path
+        from config import ACCOUNT_THRESHOLDS, GLOBAL_THRESHOLD, MODIFIED_Z_CUTOFF, NEAR_ZERO
+        from streamlit_app.lib.audit import build_audit_record
+        eff = (ACCOUNT_THRESHOLDS, GLOBAL_THRESHOLD, MODIFIED_Z_CUTOFF, NEAR_ZERO)
+        long = "word " * 200
+        record = build_audit_record([], eff, "sha256:a", "sha256:b", 1500, 800,
+                                    "max_tokens", narrative=long)
+        assert record["requires_review"] is False
+        import src.step4_output_writer as writer
+        monkeypatch.setattr(writer, "OUTPUT_DIR", tmp_path)
+        monkeypatch.setattr(writer, "AUDIT_LOG", tmp_path / "audit_log.jsonl")
+        _, audit = writer.write_output(long, [], [], 1500, 800, "max_tokens")
+        assert audit["requires_review"] is False
+
+    def test_line14_a_cut_off_reply_still_ends_with_reply_cut_off(self, cli, capsys):
+        from streamlit_app.lib.errors import model_failure_message
+        outcome = fakes.reply([fakes.thinking_block()], stop_reason="max_tokens")
+        code, stdout, lines, _, texts = cli(outcome, capsys)
+        assert code == 1 and lines == [] and texts == []
+        assert stdout.rstrip().endswith(model_failure_message("reply_cut_off"))
+
+    def test_line15_the_readmes_rates_are_configs(self):
+        import config
+        readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+        rates = config.MODEL_RATES_USD_PER_MTOK
+        rin, rout = rates[config.MODEL]
+        assert ("`{}` at USD {:g} per million input tokens and USD {:g} per million "
+                "output tokens".format(config.MODEL, rin, rout)) in readme
+        ein, eout = rates[config.EXAMPLE_MODEL]
+        assert ("was written by `{}` and is costed at that model's rates, USD {:g} and "
+                "USD {:g}".format(config.EXAMPLE_MODEL, ein, eout)) in readme
 
 
 # =============================================================================

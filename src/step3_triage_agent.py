@@ -10,7 +10,9 @@
 #
 # Step 10a: the system prompt gains the rule against new arithmetic, and each
 # benchmark line gives the benchmark's own value before its variance, so the
-# model never works one out from the actual and the variance.
+# model never works one out from the actual and the variance. Step 10c: a
+# triage entry that is not an object ends the command line with one plain
+# line, and nothing is written.
 #
 # The agent triages the anomalies Python detected: ranks them, judges timing
 # versus permanent, hypothesises a cause. It returns BOTH a narrative (for
@@ -41,6 +43,25 @@ NO_NEW_ARITHMETIC = (
 
 # What each benchmark's value is called on its line (Step 10a)
 BENCHMARK_NAME = {"prior": "last month", "budget": "budget", "forecast": "forecast"}
+
+# A triage reply whose entries are not objects (Step 10c)
+TRIAGE_NOT_IN_FORM = ("The triage reply was not in the expected form. "
+                      "Nothing was written.")
+
+
+class TriageNotInForm(RuntimeError):
+    """A triage whose JSON is not a list of objects. Its text is the one
+    plain line; on the page it is a failure like any other."""
+
+    def __init__(self):
+        super().__init__(TRIAGE_NOT_IN_FORM)
+
+
+def triage_in_form(triage_json):
+    """No JSON block (None), or a list of objects: the forms the app reads."""
+    return triage_json is None or (
+        isinstance(triage_json, list)
+        and all(isinstance(entry, dict) for entry in triage_json))
 
 
 def _default_client():
@@ -201,7 +222,8 @@ def call_claude(system_prompt, user_prompt, client=None):
     used. A reply is read by its stop reason first: a refusal, a reply cut
     off at the token limit, a reply with no text, or any API failure raises
     ModelCallFailed (a RuntimeError) with the code's one plain line, and no
-    model text goes with it."""
+    model text goes with it. A triage entry that is not an object raises
+    TriageNotInForm, also a RuntimeError, with its one plain line (Step 10c)."""
     if client is None:
         client = _default_client()
     print("\n[..] Calling Claude API ({}, effort {})...".format(MODEL, EFFORT))
@@ -213,6 +235,8 @@ def call_claude(system_prompt, user_prompt, client=None):
     # narrative and each triage entry, the shared rule
     narrative = strip_json_block(result.text)
     triage_json = parse_triage_json(result.text)
+    if not triage_in_form(triage_json):
+        raise TriageNotInForm()
     if is_short(narrative, triage_json):
         print("[WARN] Unusually short triage ({} words, under {}).".format(
             triage_words(narrative, triage_json), LOW_WORD_FLOOR))

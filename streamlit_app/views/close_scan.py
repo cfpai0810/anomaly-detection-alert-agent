@@ -754,11 +754,6 @@ with tab_live:
         if "triage_state" in st.session_state:
             state = st.session_state["triage_state"]
 
-            if state["stop_reason"] == "max_tokens":
-                st.warning(
-                    "The model's response was truncated. The triage may be "
-                    "incomplete. Consider raising MAX_TOKENS in config.py.")
-
             _summary = ""
             _actions = ""
             if state["narrative"]:

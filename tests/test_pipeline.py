@@ -1086,8 +1086,9 @@ class TestGovernanceAndExample:
         assert custom_gt != GLOBAL_THRESHOLD
         assert custom_zc != MODIFIED_Z_CUTOFF
 
-    def test_audit_requires_review_max_tokens(self, flagged):
-        """requires_review is True when stop_reason is max_tokens."""
+    def test_audit_requires_review_whatever_the_stop_reason(self, flagged):
+        """requires_review is True when accounts are flagged; a max_tokens
+        stop is no reason of its own (Step 10c)."""
         from streamlit_app.lib.audit import build_audit_record
         eff = (ACCOUNT_THRESHOLDS, GLOBAL_THRESHOLD,
                MODIFIED_Z_CUTOFF, NEAR_ZERO)

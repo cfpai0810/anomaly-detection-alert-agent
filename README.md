@@ -112,6 +112,9 @@ Its limits, each in one sentence:
 - Offset words need a favourable and an adverse movement.
 - The check knows budget, last year and forecast as comparators, so direction
   words against the prior month are not checked; the prior-month numbers are.
+- A figure that falls exactly on a half is also accepted as the prompt rounds
+  it, so at that half a written value with more places than the prompt shows
+  can pass.
 
 ---
 
