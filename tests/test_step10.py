@@ -4,7 +4,8 @@
      gives the benchmark's own value before its variance;
 10c  Step 9's carried items: a triage entry that is not an object, the
      max-tokens code gone, the exact-half sentence, the README's rates held
-     to config.py.
+     to config.py;
+10d  the live check on the new prompt, on the step10 branch.
 
 No test reaches the network or needs a key: a fake client plays the model.
 """
@@ -235,6 +236,26 @@ class Test10cCarriedItems:
         ein, eout = rates[config.EXAMPLE_MODEL]
         assert ("was written by `{}` and is costed at that model's rates, USD {:g} and "
                 "USD {:g}".format(config.EXAMPLE_MODEL, ein, eout)) in readme
+
+
+# =============================================================================
+# 10d: the live check, prepared
+# =============================================================================
+
+class Test10dTheLiveCheck:
+    def test_line16_the_new_prompt(self, tmp_path, monkeypatch):
+        client = fakes.RecordingClient(fakes.reply([fakes.text_block(TEXT)]))
+        lines, _ = _live_check_run(client, tmp_path, monkeypatch)
+        assert len(lines) == 1 and lines[0]["flags"] == []
+        system, user = _prompt()
+        assert client.requests[0]["system"] == system
+        assert client.requests[0]["messages"][0]["content"] == user
+        assert BLOCKS["Marketing Spend"][2] in user
+
+    def test_line16_the_branch_is_step10(self):
+        assert _live_check().BRANCH == "step10"
+        source = (ROOT / "scripts" / "live_check.py").read_text(encoding="utf-8")
+        assert "step9 head" not in source and "branch step9" not in source
 
 
 # =============================================================================

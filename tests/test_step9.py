@@ -646,7 +646,7 @@ def _live_check():
     return module
 
 
-def _git_says(branch="step9", head="1" * 40, changed=""):
+def _git_says(branch="step10", head="1" * 40, changed=""):
     answers = {("rev-parse", "--abbrev-ref", "HEAD"): branch,
                ("rev-parse", "HEAD"): head,
                ("status", "--porcelain", "--untracked-files=no"): changed}
@@ -684,7 +684,7 @@ def _live_check_run(client, tmp_path, monkeypatch, ticks=None):
 
 class TestLiveCheckGates:
     @pytest.mark.parametrize("git, said", [
-        (dict(branch="main"), "not step9"),
+        (dict(branch="main"), "not step10"),
         (dict(head="2" * 40), "the head is"),
         (dict(changed=" M config.py"), "a tracked file has changed"),
     ], ids=["another branch", "another head", "a changed file"])

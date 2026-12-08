@@ -1,10 +1,11 @@
-"""The owner's live check (Step 9, section 7): the app's model path, once,
-on the sample, with the owner's own key.
+"""The owner's live check (Step 9, section 7; Step 10d): the app's model
+path, once, on the sample, with the owner's own key.
 
-    python scripts/live_check.py --expect-head <step9 head> --out <results.jsonl>
+    python scripts/live_check.py --expect-head <step10 head> --out <results.jsonl>
 
 It writes the June triage, as python main.py does, through
-src/model_call.py, the one function that makes the app's model calls.
+src/model_call.py, the one function that makes the app's model calls. The
+prompt is Step 10a's: it gives each benchmark's value.
 
 For the call it writes one JSON line to --out: the model asked for and the
 model served, the stop reason, the effort, the input and output tokens, the
@@ -17,7 +18,7 @@ no model text beyond what the app itself shows (a flag quotes the words it
 flags, as the app's box does). It writes nothing else, anywhere: no triage
 file, no PDF, no CSV and no audit line.
 
-Before anything is sent it checks that the clone is on branch step9, at
+Before anything is sent it checks that the clone is on branch step10, at
 the head given, with no change to a tracked file; and that --out is outside
 the clone. The key is read from ANTHROPIC_API_KEY only, and no .env file is
 read. The client is built
@@ -40,7 +41,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 API_URL = "https://api.anthropic.com"
-BRANCH = "step9"
+BRANCH = "step10"
 APP = "P3"
 
 
