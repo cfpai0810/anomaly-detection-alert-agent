@@ -1,6 +1,6 @@
 {
   "written_by": "tests/conftest.py, after a full, passing run of the whole suite",
-  "total": 666,
+  "total": 670,
   "by_file": {
     "tests/test_checks.py": 221,
     "tests/test_counts.py": 15,
@@ -9,6 +9,7 @@
     "tests/test_pipeline.py": 249,
     "tests/test_signoff.py": 9,
     "tests/test_step10.py": 41,
+    "tests/test_step10e.py": 4,
     "tests/test_step9.py": 114
   },
   "by_class": {
@@ -19,6 +20,7 @@
     "Test10cATriageNotInFormOnEveryPath": 18,
     "Test10cCarriedItems": 4,
     "Test10dTheLiveCheck": 2,
+    "Test10eItem1TheCostLine": 3,
     "Test9aTheModel": 32,
     "Test9bTheCheck": 10,
     "Test9cHashes": 8,
@@ -38,7 +40,7 @@
     "TestDeploymentPins": 1,
     "TestDetectAnomalies": 9,
     "TestDirectionCheck": 20,
-    "TestEverything": 2,
+    "TestEverything": 3,
     "TestFaTheSign": 32,
     "TestFbStrictNames": 13,
     "TestFileSha256": 3,
