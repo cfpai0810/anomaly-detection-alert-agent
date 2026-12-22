@@ -2478,10 +2478,12 @@ class TestStep5bSignOff:
     def test_5b_from_run_to_final(self, stand_in, downloads):
         at = _triaged()
         live = at.tabs[1]
-        # After the triage and its downloads, at the level of its siblings
+        # After the triage and its downloads, at the level of its siblings;
+        # the Reviewer's note section is Step 11's
         headings = [m.value for m in live.markdown if m.value.startswith("#")]
         assert headings == ["#### The close", "#### Detection sensitivity",
-                            "#### Scan results", "#### AI triage", "#### Sign-off"]
+                            "#### Scan results", "#### AI triage",
+                            "#### Reviewer's note", "#### Sign-off"]
         section = _signoff_section(at)
         assert section == ["#### Sign-off", _SIGN_MEANS, _DRAFT_CHIP,
                            "Outstanding before you sign:", section[4],

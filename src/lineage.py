@@ -45,10 +45,12 @@ def short(sha: str) -> str:
     return sha[:12]
 
 
-def signoff_links(*, flags, input_files_used, signed_text) -> dict:
-    """What a sign-off record adds to link it up (Steps 9b and 9c): every
-    flag the reviewer saw, as acknowledged_flags; the run's input files; and
-    the SHA-256 of the exact text signed."""
+def signoff_links(*, flags, input_files_used, signed_text, note_text=None) -> dict:
+    """What a sign-off record adds to link it up (Steps 9b, 9c and 11): every
+    flag the reviewer saw, as acknowledged_flags; the run's input files; the
+    SHA-256 of the exact text signed; and the SHA-256 of the reviewer's note
+    that stands at sign-off, or None when there is no note."""
     return {"acknowledged_flags": list(flags),
             "input_files": dict(input_files_used),
-            "signed_text_sha256": text_sha256(signed_text)}
+            "signed_text_sha256": text_sha256(signed_text),
+            "signed_note_sha256": None if note_text is None else text_sha256(note_text)}

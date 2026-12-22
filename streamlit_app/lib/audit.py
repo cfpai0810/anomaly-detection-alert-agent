@@ -9,6 +9,8 @@
 # Step 9 a row also keeps the model that served the triage, its effort, the
 # input files with their SHA-256, and the figure check's flags; a sign-off
 # adds the flags acknowledged, the input files and the signed text's hash.
+# Step 11: keep_note() puts the reviewer's note on its run's row, and a
+# sign-off adds the note that stands and its hash.
 # =============================================================================
 
 from datetime import datetime, timezone
@@ -100,6 +102,23 @@ def sign_run(run, signed, acknowledged, links=None):
     record.update(signed.record(acknowledged))
     if links:
         record.update(links)
+    # Step 11: the row keeps the notes replaced before sign-off
+    record.setdefault("notes_replaced", [])
+    return record
+
+
+def keep_note(run, note_record, replaced_record=None):
+    """Put the reviewer's note on the row of run number `run` (Step 11), as
+    sign_run numbers the runs. note_record is Note.record() from
+    src/review_note.py, kept as reviewer_note; replaced_record, when given,
+    is the note it replaced, kept in notes_replaced."""
+    import streamlit as st
+    runs = st.session_state[AUDIT_KEY]
+    record = runs[len(runs) - run]
+    kept = record.setdefault("notes_replaced", [])
+    if replaced_record is not None:
+        kept.append(replaced_record)
+    record["reviewer_note"] = note_record
     return record
 
 

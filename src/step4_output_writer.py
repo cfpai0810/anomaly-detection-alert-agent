@@ -34,6 +34,8 @@ from config import (
     CURRENCY_SYMBOL, CURRENCY_CODE,
 )
 from src import figures, hashing, lineage
+from src.review_note import NOTE_HEADING
+from src.signoff import pdf_name
 
 # ── Page geometry and palette (same system as Projects 1 and 2) ───────────────
 PAGE_W = A4[0] - 4 * cm
@@ -73,6 +75,8 @@ S_TBL_NUM = ParagraphStyle("TblNum", fontName="Helvetica", fontSize=8,
                 textColor=BODY_DARK, leading=10, alignment=TA_RIGHT)
 S_STATUS  = ParagraphStyle("Status", fontName="Helvetica-Bold", fontSize=10,
                 textColor=DARK_BLUE, leading=13)
+S_NOTE_LINE = ParagraphStyle("NoteLine", fontName="Helvetica", fontSize=8,
+                textColor=MUTED, leading=13)
 
 PRIORITY_COLORS = {
     "HIGH":   (FLAG_RED, FLAG_BG),
@@ -675,7 +679,7 @@ def _triage_narrative_section(triage_json, summary):
 
 def _build_pdf_story(triage_narrative, flagged, triage_json, tok_in, tok_out,
                      effective_thresholds=None, status_line=None, *,
-                     model=MODEL, figure_flags=None, input_files=None):
+                     model=MODEL, figure_flags=None, input_files=None, note=None):
     """Assemble the list of ReportLab flowables for the review PDF.
 
     status_line is the web page's sign-off status (pdf_status_line in
@@ -685,7 +689,11 @@ def _build_pdf_story(triage_narrative, flagged, triage_json, tok_in, tok_out,
     Step 9: model is the model that served the triage, in the footer. The
     figure check's flags (figure_flags) print in a short section after the
     AI triage, and the input files print with the first 12 characters of
-    each SHA-256 (input_files; None hashes the two input files)."""
+    each SHA-256 (input_files; None hashes the two input files).
+
+    Step 11: note, when given, is the reviewer's note on the web page's live
+    triage (src/review_note.py's Note), printed after the AI triage, in the
+    DRAFT and the FINAL PDF alike."""
     now    = datetime.now(timezone.utc)
     ts_log = now.isoformat()
 
@@ -715,6 +723,17 @@ def _build_pdf_story(triage_narrative, flagged, triage_json, tok_in, tok_out,
     elif summary:
         story.append(Paragraph("<b>Summary.</b> " + clean_markdown(summary), S_BODY))
     story.append(Spacer(1, 0.25 * cm))
+
+    # The reviewer's note (the web page's live triage only, Step 11): the
+    # reviewer's words, in the standard fonts' characters and escaped
+    if note is not None:
+        story.append(_section_header(pdf_text(NOTE_HEADING.upper())))
+        story.append(Spacer(1, 0.2 * cm))
+        story.append(Paragraph(
+            pdf_text(pdf_name(note.text)).replace("\n", "<br/>"), S_BODY))
+        story.append(Spacer(1, 0.1 * cm))
+        story.append(Paragraph(pdf_text(pdf_name(note.line)), S_NOTE_LINE))
+        story.append(Spacer(1, 0.25 * cm))
 
     # The figure check on the triage (Step 9b)
     if figure_flags is not None:
@@ -793,15 +812,16 @@ def write_pdf(triage_narrative, flagged, triage_json, tok_in, tok_out, *,
 
 def build_pdf_bytes(triage_narrative, flagged, triage_json, tok_in, tok_out,
                     effective_thresholds=None, status_line=None, *,
-                    model=MODEL, figure_flags=None, input_files=None):
+                    model=MODEL, figure_flags=None, input_files=None, note=None):
     """Build the review PDF in memory and return the bytes. The web page
     passes its sign-off status_line (DRAFT or FINAL); without one the PDF
     has no status line, as the CLI's. Step 9: model, figure_flags and
-    input_files as in _build_pdf_story."""
+    input_files as in _build_pdf_story; Step 11: and the reviewer's note."""
     story = _build_pdf_story(triage_narrative, flagged, triage_json,
                              tok_in, tok_out, effective_thresholds,
                              status_line, model=model,
-                             figure_flags=figure_flags, input_files=input_files)
+                             figure_flags=figure_flags, input_files=input_files,
+                             note=note)
     buf = io.BytesIO()
     doc = _build_pdf_doc(buf)
     doc.build(story)

@@ -5,7 +5,10 @@
 # key or shows a keyless worked example at default thresholds. Each triage
 # run is recorded in a session audit trail. A live triage ends with the
 # Sign-off section (the rule in src/signoff.py, after Project 6): its PDF is
-# a DRAFT until a named reviewer signs it.
+# a DRAFT until a named reviewer signs it. Step 11: under the triage and its
+# box, a Reviewer's note section takes the reviewer's context, under the name
+# in the Sign-off section (the rule in src/review_note.py). The note is part
+# of what is signed, never clears a flag, and is read only once signed.
 # =============================================================================
 
 import hashlib
@@ -37,9 +40,10 @@ from streamlit_app.lib.triage_helpers import (
 )
 from streamlit_app.lib.cost import format_cost
 from streamlit_app.lib.errors import friendly_message
-from streamlit_app.lib.audit import record_run, get_runs, sign_run
+from streamlit_app.lib.audit import record_run, get_runs, sign_run, keep_note
 from streamlit_app.lib.example import load_example
 from streamlit_app.lib.figure_box import figure_box_html
+from streamlit_app.lib.note_box import note_html
 from src import figures, lineage
 from src.step1_data_loader import load_close, load_history
 from src.step2_detection_engine import detect_anomalies
@@ -53,6 +57,9 @@ from src.step4_output_writer import (
 from src.signoff import (
     FINAL, SCOPE_NOTE, STALE_CAPTION, WORD_HELP, WORD_LABEL,
     SignOff, pdf_status_line, sign_off,
+)
+from src.review_note import (
+    NOTE_HEADING, NOTE_LIMIT, NOTE_MEANS, NOTE_SIGNED_REFUSAL, add_note,
 )
 from config import (
     CLOSE_FILE, HISTORY_FILE,
@@ -508,6 +515,13 @@ _NAME_KEPT_KEY = "cs_reviewer_kept"
 _SIGN_KEY = "cs_sign"
 _SIGN_FOR_KEY = "cs_sign_for"
 _REFUSAL_KEY = "cs_signoff_refusal"
+# The reviewer's note that stands (a Note) and the result it was written
+# for, the note box, and the last refusal (Step 11)
+_NOTE_KEY = "cs_note"
+_NOTE_FOR_KEY = "cs_note_for"
+_NOTE_TEXT_KEY = "cs_note_text"
+_NOTE_TEXT_FOR_KEY = "cs_note_text_for"
+_NOTE_REFUSAL_KEY = "cs_note_refusal"
 
 _SIGN_MEANS = ("Signing says you have read the result against the figures "
                "above. The figures come from Python. The figure check flags "
@@ -563,11 +577,12 @@ def _keep_name():
     st.session_state[_NAME_KEPT_KEY] = st.session_state.get(_REVIEWER_KEY, "")
 
 
-def _sign_off(run, result, outstanding, links):
+def _sign_off(run, result, outstanding, links, note):
     """The Sign off button (on_click, as in Project 6). The rule decides; the
     page keeps the sign-off, the result it was signed for, and adds it to
     the run's row in the session audit, with links (Step 9: every flag
-    acknowledged, the run's input files, the signed text's SHA-256)."""
+    acknowledged, the run's input files, the signed text's SHA-256; Step 11:
+    the note's SHA-256) and the note that stands, or none."""
     ss = st.session_state
     signed, refusal = sign_off(ss.get(_REVIEWER_KEY), ss.get(_SIGN_KEY),
                                already_signed=_SIGNED_OFF_KEY in ss)
@@ -576,7 +591,69 @@ def _sign_off(run, result, outstanding, links):
         return
     ss[_SIGNED_OFF_KEY] = signed
     ss[_SIGNED_FOR_KEY] = result
-    sign_run(run, signed, outstanding, links)
+    sign_run(run, signed, outstanding, dict(
+        links, reviewer_note=None if note is None else note.record()))
+
+
+def _standing_note(result):
+    """The note that stands for this result, or None. A note written for
+    another result stays on its own run's audit row: this is a new DRAFT
+    with no note. The note box is cleared whenever the result it was
+    written for changes (Step 11)."""
+    ss = st.session_state
+    note = ss.get(_NOTE_KEY)
+    if note is not None and ss.get(_NOTE_FOR_KEY) != result:
+        del ss[_NOTE_KEY]
+        del ss[_NOTE_FOR_KEY]
+        note = None
+    if ss.get(_NOTE_TEXT_FOR_KEY) != result:
+        ss[_NOTE_TEXT_KEY] = ""
+        ss[_NOTE_TEXT_FOR_KEY] = result
+    return note
+
+
+def _add_note(run, result):
+    """The Add note button (on_click). The rule in src/review_note.py
+    decides; the page keeps the note and the result it was written for, and
+    puts it on the run's row in the session audit. A note added again
+    replaces the one before, which the row keeps in notes_replaced. The
+    flags, the box and what signing acknowledges do not change."""
+    ss = st.session_state
+    note, refusal = add_note(
+        ss.get(_REVIEWER_KEY), ss.get(_NOTE_TEXT_KEY),
+        already_signed=(_SIGNED_OFF_KEY in ss and ss.get(_SIGNED_FOR_KEY) == result))
+    if refusal:
+        ss[_NOTE_REFUSAL_KEY] = refusal
+        return
+    replaced = ss.get(_NOTE_KEY) if ss.get(_NOTE_FOR_KEY) == result else None
+    ss[_NOTE_KEY] = note
+    ss[_NOTE_FOR_KEY] = result
+    keep_note(run, note.record(), None if replaced is None else replaced.record())
+
+
+def _render_note(run, result, signed):
+    """The Reviewer's note section for the live triage (Step 11), under the
+    triage and its box: what a note is, the note that stands, then the box
+    to write one and Add note. The name is the Sign-off section's. Once
+    signed, the note is read only. Returns the note that stands."""
+    ss = st.session_state
+    note = _standing_note(result)
+    refusal = ss.pop(_NOTE_REFUSAL_KEY, None)
+    st.markdown("#### " + NOTE_HEADING)
+    st.markdown(NOTE_MEANS)
+    if note is not None:
+        st.markdown(note_html(note), unsafe_allow_html=True)
+    if signed is None:
+        st.text_area("Note", key=_NOTE_TEXT_KEY, max_chars=NOTE_LIMIT,
+                     help="Added under the reviewer name in the Sign-off section "
+                          "below. Adding a note again replaces it.")
+    st.button("Add note", key="cs_add_note", on_click=_add_note,
+              args=(run, result), disabled=signed is not None)
+    if signed is not None:
+        st.caption(NOTE_SIGNED_REFUSAL)
+    if refusal:
+        st.warning(refusal)
+    return note
 
 
 def _download_pdf(signed, pdf, pdf_error, file_name):
@@ -595,12 +672,13 @@ def _download_pdf(signed, pdf, pdf_error, file_name):
 
 
 def _render_signoff(run, result, signed, stale, outstanding, *, pdf,
-                    pdf_error, pdf_name, flags, links):
+                    pdf_error, pdf_name, flags, links, note=None):
     """The Sign-off section: DRAFT with the boxes and the button, or FINAL
     and read only, each with its PDF in Project 4's order. Stale (the
     thresholds on screen are not those the triage was run at) keeps the
     button disabled. Step 9: the DRAFT summary lists every flag the figure
-    check raised (flags), and a sign-off keeps links."""
+    check raised (flags), and a sign-off keeps links; Step 11: and the note
+    that stands (note)."""
     ss = st.session_state
     refusal = ss.pop(_REFUSAL_KEY, None)
 
@@ -631,7 +709,7 @@ def _render_signoff(run, result, signed, stale, outstanding, *, pdf,
     st.text_input("Reviewer name", key=_REVIEWER_KEY, on_change=_keep_name)
     st.text_input(WORD_LABEL, key=_SIGN_KEY, help=WORD_HELP)
     st.button("Sign off", key="cs_signoff", type="primary", on_click=_sign_off,
-              args=(run, result, outstanding, links), disabled=stale)
+              args=(run, result, outstanding, links, note), disabled=stale)
     if stale:
         st.caption(STALE_CAPTION)
     st.caption(SCOPE_NOTE)
@@ -784,6 +862,8 @@ with tab_live:
             _result = _result_fingerprint(state, flagged, _thresholds)
             _signed = _standing_signoff(_result)
             _stale = state["thresholds"] != _thresholds
+            # Step 11: the reviewer's note on this triage
+            _note = _render_note(state["run"], _result, _signed)
 
             _dl_triage = list(state["matched"].values())
             # In UTC, as the signed line is, whatever the server's own zone
@@ -798,7 +878,7 @@ with tab_live:
                     effective_thresholds=(eff_at, eff_gt, eff_zc, eff_nz),
                     status_line=pdf_status_line(_signed),
                     model=state["model"], figure_flags=state["figure_flags"],
-                    input_files=state["input_files"])
+                    input_files=state["input_files"], note=_note)
             except Exception as exc:
                 _dl_pdf = None
                 _dl_pdf_error = friendly_message(exc)
@@ -816,12 +896,13 @@ with tab_live:
             _links = lineage.signoff_links(
                 flags=figures.flag_records(state["figure_flags"]),
                 input_files_used=state["input_files"],
-                signed_text=state["signed_text"])
+                signed_text=state["signed_text"],
+                note_text=None if _note is None else _note.text)
             _render_signoff(state["run"], _result, _signed, _stale,
                             outstanding_lines(flagged), pdf=_dl_pdf,
                             pdf_error=_dl_pdf_error,
                             pdf_name="close_review_{}.pdf".format(_dl_ts),
-                            flags=state["figure_flags"], links=_links)
+                            flags=state["figure_flags"], links=_links, note=_note)
 
 with tab_example:
     if fingerprint == example["fingerprint"]:
