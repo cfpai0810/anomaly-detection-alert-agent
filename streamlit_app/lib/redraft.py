@@ -16,6 +16,12 @@
 # then the Sign-off button is disabled with CHOOSE_FIRST. The current text,
 # the one signed, is the last draft chosen: the first, until a redraft is
 # used. The page keeps the entries; this module only builds and reads them.
+#
+# Step 11c: the flags shown with a text, the current one or a redraft
+# waiting, add the earlier-note flag when it was redrafted with a note since
+# replaced (flags_shown); and every redraft attempt's tokens, failures
+# included, are added to the result's wherever its tokens or cost are shown
+# (redraft_tokens).
 # =============================================================================
 
 import json
@@ -26,7 +32,7 @@ from src.checks import Flag
 from src.model_call import call_model
 from src.review_note import (
     ATTRIBUTION_FLAG, MAX_REDRAFTS, NOTE_SIGNED_REFUSAL, REDRAFT_LIMIT_REFUSAL,
-    REDRAFT_NEEDS_NOTE, REDRAFT_RULE, attribution_flag, prompt_blocks,
+    REDRAFT_NEEDS_NOTE, REDRAFT_RULE, attribution_flag, earlier_note_flag, prompt_blocks,
 )
 from src.signoff import STALE_CAPTION
 
@@ -40,6 +46,9 @@ NOT_SIGNED = "not signed"
 # The attribution flag as one more line of the "Figures and words to check"
 # box, and one more flag that signing acknowledges
 ATTRIBUTION = "attribution"
+# The earlier-note flag (Step 11c) in the same way: one more line of the box,
+# and one more flag that signing acknowledges
+EARLIER_NOTE = "earlier_note"
 
 
 def redraft_prompts(system, user, current_text, note):
@@ -179,6 +188,26 @@ def flags_of(entry):
     if entry["attribution"]:
         flags.append(Flag(ATTRIBUTION, "", None, entry["attribution"]))
     return flags
+
+
+def flags_shown(entry, note):
+    """The flags shown with a draft, the current text or a redraft waiting,
+    when note is the note that stands: flags_of, then the earlier-note flag
+    when the draft is a redraft made with a note since replaced (Step 11c)."""
+    flags = flags_of(entry)
+    flag = earlier_note_flag(entry["note_sha256"], note)
+    if flag is not None:
+        flags.append(Flag(EARLIER_NOTE, "", None, flag))
+    return flags
+
+
+def redraft_tokens(drafts):
+    """(input, output) tokens of every redraft asked for, failures included,
+    to add to the result's own wherever its tokens or cost are shown (Step
+    11c). A count the call did not report adds nothing."""
+    asked = [entry for entry in drafts if entry["kind"] == REDRAFT]
+    return (sum(entry["input_tokens"] or 0 for entry in asked),
+            sum(entry["output_tokens"] or 0 for entry in asked))
 
 
 def flag_lines(entry):

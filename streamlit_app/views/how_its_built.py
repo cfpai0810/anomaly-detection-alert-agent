@@ -98,7 +98,16 @@ st.write(
     "not say which words come from the note. The reviewer sees the redraft "
     "with its changes marked and uses it or keeps the current text before "
     "signing; every draft stays on record, and the PDF lists the drafts not "
-    "signed.")
+    "signed. The note and the drafts belong to the run, and only Run AI triage "
+    "makes a new result: thresholds moved away and back leave them as they "
+    "were. A threshold move makes the triage stale, so no redraft is asked "
+    "for, or hides it while another set of accounts is flagged, until the "
+    "thresholds come back. The model is given its draft in the "
+    "reply form the app reads. If the note is replaced after a redraft was "
+    "asked with it, that text carries one more flag, saying it was redrafted "
+    "with an earlier note, until the note is put back word for word. The cost "
+    "line counts every call made for the result, each redraft's included, a "
+    "failed one too.")
 
 st.info(
     "In one line: the model reads the flagged accounts and writes the "

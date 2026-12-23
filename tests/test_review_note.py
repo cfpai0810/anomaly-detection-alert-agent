@@ -1,6 +1,7 @@
 """The shared reviewer's note and redraft (src/review_note.py), and the note's
 hash in a sign-off record (src/lineage.py, Step 11): the same tests in every
-project."""
+project. Step 11c adds a tab made one space and the earlier-note flag, read
+through the module so that each of those tests stands alone."""
 import html
 import re
 import sys
@@ -73,8 +74,15 @@ class TestTheConstants:
 
 class TestCleanNote:
     def test_control_characters_go_but_the_newline_stays(self):
-        assert clean_note("First line\nsecond\x00 line\x1f\r\n\tend") == (
+        assert clean_note("First line\nsecond\x00 line\x1f\r\nend\x07") == (
             "First line\nsecond line\nend")
+
+    def test_a_tab_becomes_one_space(self):
+        # Step 11c: "Q3, tab, budget, tab, 120", as pasted from a spreadsheet
+        assert clean_note("Q3\tbudget\t120") == "Q3 budget 120"
+
+    def test_each_tab_is_one_space_and_the_rest_still_go(self):
+        assert clean_note("A\t\tB\x00\x1f\rC\n\tD") == "A  BC\n D"
 
     def test_spaces_and_newlines_around_it_are_trimmed(self):
         assert clean_note("\n\n  The note.  \n ") == "The note."
@@ -230,6 +238,41 @@ class TestAttributionFlag:
     def test_an_empty_redraft_with_a_note_is_flagged(self):
         assert attribution_flag("", _note()) == ATTRIBUTION_FLAG
         assert attribution_flag(None, _note()) == ATTRIBUTION_FLAG
+
+
+class TestEarlierNoteFlag:
+    """Step 11c: a text redrafted with a note since replaced says so."""
+    USED = "The supplier confirmed by email that the invoice is paid."
+    NOW = "Disregard: the supplier has not replied yet."
+
+    def test_the_words(self):
+        assert review_note.EARLIER_NOTE_FLAG == (
+            "The text was redrafted with an earlier note, since replaced. The note "
+            "shown is not the one it used.")
+
+    def test_it_fires_once_the_note_is_replaced(self):
+        used, now = _note(self.USED), _note(self.NOW)
+        assert review_note.earlier_note_flag(used.sha256, now) == (
+            review_note.EARLIER_NOTE_FLAG)
+
+    def test_it_fires_with_no_note_standing(self):
+        assert review_note.earlier_note_flag(_note(self.USED).sha256, None) == (
+            review_note.EARLIER_NOTE_FLAG)
+
+    def test_never_for_a_first_draft(self):
+        assert review_note.earlier_note_flag(None, _note(self.NOW)) is None
+        assert review_note.earlier_note_flag(None, None) is None
+
+    def test_not_while_its_note_stands(self):
+        note = _note(self.USED)
+        assert review_note.earlier_note_flag(note.sha256, note) is None
+
+    def test_not_for_a_note_put_back_word_for_word(self):
+        used = _note(self.USED)
+        back, _ = add_note("B. Reviewer", "  " + self.USED + "\n", already_signed=False,
+                           now=WHEN + timedelta(minutes=5))
+        assert back.text == used.text and back.at != used.at
+        assert review_note.earlier_note_flag(used.sha256, back) is None
 
 
 class TestDiffHtml:

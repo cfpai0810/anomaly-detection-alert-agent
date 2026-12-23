@@ -7,7 +7,9 @@ It writes the June triage, as python main.py does, through
 src/model_call.py, the one function that makes the app's model calls. The
 prompt is Step 10a's: it gives each benchmark's value.
 
-For the call it writes one JSON line to --out: the model asked for and the
+For each call it writes one JSON line to --out, as soon as the call ends
+(Step 11c), so a later call that fails or crashes leaves the lines of the
+calls already made: the model asked for and the
 model served, the stop reason, the effort, the input and output tokens, the
 failure code if any, the figure check's flags on the triage (its narrative
 and each triage entry), the input files' SHA-256, the text (exactly the
@@ -20,11 +22,12 @@ text.
 
 Then (Step 11) it asks for one redraft of that triage, "redraft", with the
 note in REDRAFTS, as the page's Redraft with this note asks
-(streamlit_app/lib/redraft.py): the draft is the text the app signs
-(triage_text), and the redraft must keep the JSON form and the same accounts
-in the same order, else its code is triage_not_in_form. Its line also holds
-its note, its attribution flag (or null) and the SHA-256 of the draft it
-came from (parent_sha256). A first call that fails leaves no draft, so no
+(streamlit_app/lib/redraft.py): the draft goes in in the reply form the app
+reads (triage_reply, Step 11c), the narrative then the fenced json block,
+and the redraft must keep the JSON form and the same accounts in the same
+order, else its code is triage_not_in_form. Its line also holds its note,
+its attribution flag (or null) and the SHA-256 of the draft it came from,
+the text the app signs (triage_text), as parent_sha256. A first call that fails leaves no draft, so no
 redraft is asked for. It writes no key, no request id and
 no model text beyond what the app itself shows (a flag quotes the words it
 flags, as the app's box does). It writes nothing else, anywhere: no triage
@@ -138,19 +141,31 @@ def _same_accounts(before, after) -> bool:
         == [entry.get("account") for entry in after])
 
 
+def _write(out: Path, line: dict) -> dict:
+    """One call's line, added to out as soon as its call ends (Step 11c).
+    Returns the line."""
+    with open(out, "a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(line) + "\n")
+    return line
+
+
 def _redraft_lines(client, system_prompt, user_prompt, shown, run_figures,
-                   input_files) -> list[dict]:
+                   input_files, out: Path) -> list[dict]:
     """The redraft of the triage (Step 11), asked with its note as the page
-    asks, never retried. shown is the first triage as the app shows it."""
+    asks, never retried, its line written to out as its call ends. shown is
+    the first triage as the app shows it; the model is given it in the reply
+    form the app reads (Step 11c)."""
     from datetime import datetime, timezone
     from src import figures, lineage
     from src.review_note import Note, attribution_flag
     from src.step3_triage_agent import (
         TRIAGE_NOT_IN_FORM_CODE, TriageNotInForm, parse_triage_json, strip_json_block,
+        triage_reply,
     )
     from src.step4_output_writer import triage_text
     from streamlit_app.lib import redraft
-    draft = triage_text(shown["narrative"], shown["triage"])
+    signed = triage_text(shown["narrative"], shown["triage"])
+    draft = triage_reply(shown["narrative"], shown["triage"])
     lines = []
     for call, said in REDRAFTS:
         note = Note(NOTE_BY, said, datetime.now(timezone.utc))
@@ -172,14 +187,14 @@ def _redraft_lines(client, system_prompt, user_prompt, shown, run_figures,
                     triage_text(text["narrative"], triage), note)
         line = _line(call, result, flags, input_files, text, seconds, code)
         line.update({"note": note.text, "attribution": attribution,
-                     "parent_sha256": lineage.text_sha256(draft)})
-        lines.append(line)
+                     "parent_sha256": lineage.text_sha256(signed)})
+        lines.append(_write(out, line))
     return lines
 
 
 def run(client, out: Path) -> list[dict]:
-    """The June triage and its redraft, their lines written to out. Returns
-    the lines."""
+    """The June triage and its redraft, each line written to out as its call
+    ends. Returns the lines."""
     from config import CLOSE_FILE, CLOSE_PERIOD, DEFAULT_ENTITY, HISTORY_FILE
     from src import figures
     from src.model_call import call_model
@@ -215,14 +230,12 @@ def run(client, out: Path) -> list[dict]:
             figure_flags = figures.check_triage(
                 text["narrative"], text["triage"],
                 figures.build(close_df, history, n_flagged=len(flagged)))
-    lines = [_line("triage", result, figure_flags, input_files, text, seconds, code)]
+    lines = [_write(out, _line("triage", result, figure_flags, input_files, text,
+                               seconds, code))]
     if text is not None:
         lines += _redraft_lines(client, system_prompt, user_prompt, text,
                                 figures.build(close_df, history, n_flagged=len(flagged)),
-                                input_files)
-    with open(out, "a", encoding="utf-8", newline="\n") as fh:
-        for line in lines:
-            fh.write(json.dumps(line) + "\n")
+                                input_files, out)
     return lines
 
 

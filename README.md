@@ -182,10 +182,34 @@ hash of its request), and the sign-off keeps `signed_draft`, the draft
 signed. The PDF prints the triage signed, then the note, then any other
 draft under "Earlier drafts (not signed)".
 
+Step 11c, after the reviewer's verdict. The note, the notes it replaced, the
+drafts and the attempts belong to the run, not to its thresholds: only Run
+AI triage makes a new result. Thresholds moved away and back leave them as
+they were. At other thresholds that flag the same accounts the result is
+stale: the note and the current text stay on screen, and Redraft with this
+note and Sign off are refused with the stale line. At thresholds that flag
+another set the triage is hidden, with the line saying the flagged set
+changed, until its own set is back; Run AI triage there is a new result,
+which replaces it. Moving the thresholds clears a sign-off, as before. A
+redraft's draft goes to the model in the reply form the app reads: the
+narrative, then the fenced json block with `{"triage": [...]}`; `text`,
+`text_sha256` and `parent_sha256` stay on the text as signed. A note
+replaced after a redraft was asked with it puts one more line in the box of
+that text, the current one or a redraft waiting: "The text was redrafted
+with an earlier note, since replaced. The note shown is not the one it
+used." Signing acknowledges it with the other flags, and the PDF prints it;
+it goes when the note it used is put back word for word, and a first draft
+never has it. The cost line under the triage, in the session audit list and
+on the PDF's cover counts every call made for the result: the first and each
+redraft, a failed one included. The row's own `tokens_in` and `tokens_out`
+stay the first call's, since `drafts` holds the rest. A tab in a note
+becomes one space, so words pasted from a spreadsheet stay apart.
+
 The rule, its messages and the redraft are `src/review_note.py` and
 `streamlit_app/lib/redraft.py`, the same bytes in all five projects of the
 series, with their tests. The live check asks for one redraft of its
-triage, with a note about the Marketing Spend jump. The attribution check
+triage, with a note about the Marketing Spend jump, and writes each call's
+line as soon as the call ends. The attribution check
 reads for a phrase such as "The reviewer notes"; it cannot tell whether the
 words around that phrase are the note's.
 
@@ -354,7 +378,7 @@ names the inputs it came from.
 ## Test suite
 
 <!-- test-count: written by tests/conftest.py after a full, passing run, from generated/test_counts.json; never typed -->
-The suite has **799 tests**, counted by its last full, passing run (`generated/test_counts.json`).
+The suite has **836 tests**, counted by its last full, passing run (`generated/test_counts.json`).
 <!-- /test-count -->
 
 The suite blocks every connection that leaves this machine, including during

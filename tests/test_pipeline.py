@@ -2592,20 +2592,25 @@ class TestStep5bSignOff:
         at.button(key="run_triage").click().run()
         assert _boxes(at) == [("cs_reviewer", "A. Reviewer"), ("cs_sign", "")]
 
-    def test_5b_thresholds_that_change_the_flags_clear_the_triage(self, stand_in):
+    def test_5b_thresholds_that_change_the_flags_hide_the_triage(self, stand_in):
         at = _triaged()
         _sign(at, "A. Reviewer")
-        # The page clears a triage whose flagged set changed, and the section
-        # goes with it: no stale triage is ever on screen.
+        # The page does not draw a triage whose flagged set changed, and the
+        # section goes with it: no triage is ever on screen beside accounts
+        # it was not run on.
         at.select_slider(key="mat_level").set_value("High").run()
         assert not at.exception
         assert "The flagged set changed. Run AI triage again to interpret the " \
                "current accounts." in [i.value for i in at.info]
         assert "#### Sign-off" not in [m.value for m in at.markdown]
         assert _download_labels(at) == []
-        # Back to Medium: the triage was cleared, so still nothing to sign.
+        # Back to Medium (Step 11c): the triage was kept, so run 1 is back, as
+        # a DRAFT: its sign-off was reset while it was hidden, the name stays
+        # and SIGN is typed again.
         at.select_slider(key="mat_level").set_value("Medium").run()
-        assert "#### Sign-off" not in [m.value for m in at.markdown]
+        assert _signoff_section(at)[2] == _DRAFT_CHIP
+        assert _boxes(at) == [("cs_reviewer", "A. Reviewer"), ("cs_sign", "")]
+        assert len(_audit_rows(at)) == 1
         # A new triage is a new DRAFT with the name kept.
         at.button(key="run_triage").click().run()
         assert _signoff_section(at)[2] == _DRAFT_CHIP

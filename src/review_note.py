@@ -9,6 +9,11 @@
 # definition, as src/signoff.py does for the sign-off. Pure Python: no
 # Streamlit and no model call.
 #
+# Step 11c: a tab in a note becomes one space, so words pasted from a
+# spreadsheet stay apart; and a text redrafted with a note since replaced
+# carries the earlier-note flag (earlier_note_flag), as the attribution flag
+# is carried.
+#
 # The note is a person's context, not data. It never clears a flag, no
 # figure may enter from it, and it reaches the model as data inside the
 # reviewer_note block, escaped, after the instructions.
@@ -38,6 +43,8 @@ CHOOSE_FIRST = "Choose the redraft or keep the current text before signing."
 NOTE_MEANS = ("The note is a person's context, not data. It never clears a flag: signing "
               "still acknowledges every flag listed.")
 ATTRIBUTION_FLAG = "The redraft does not say which words come from the reviewer's note."
+EARLIER_NOTE_FLAG = ("The text was redrafted with an earlier note, since replaced. The "
+                     "note shown is not the one it used.")
 
 REDRAFT_RULE = (
     "A reviewer has read the draft and written a note. Revise the draft in the light of "
@@ -53,13 +60,13 @@ ATTRIBUTION_PHRASES = ("the reviewer notes", "the reviewer noted", "the reviewer
 
 
 def clean_note(text) -> str:
-    """The note as it is kept and shown: control characters removed except
-    the newline, spaces and newlines around it trimmed, at most NOTE_LIMIT
-    characters."""
+    """The note as it is kept and shown: a tab made one space, every other
+    control character removed except the newline, spaces and newlines around
+    it trimmed, at most NOTE_LIMIT characters."""
     if text is None:
         return ""
-    kept = "".join(ch for ch in str(text)
-                   if ch == "\n" or unicodedata.category(ch)[0] != "C")
+    kept = "".join(" " if ch == "\t" else ch for ch in str(text)
+                   if ch in "\n\t" or unicodedata.category(ch)[0] != "C")
     return kept.strip()[:NOTE_LIMIT].strip()
 
 
@@ -125,6 +132,19 @@ def attribution_flag(redraft_text: str, note) -> str | None:
     if any(phrase in said for phrase in ATTRIBUTION_PHRASES):
         return None
     return ATTRIBUTION_FLAG
+
+
+def earlier_note_flag(note_sha256, note) -> str | None:
+    """EARLIER_NOTE_FLAG when a text was redrafted with a note (note_sha256,
+    the hash its draft keeps of that note) that is not the note standing now;
+    otherwise None. A first draft has no note_sha256, so it never fires; a
+    note put back word for word has the same hash, so it does not fire
+    either."""
+    if note_sha256 is None:
+        return None
+    if note is not None and note.sha256 == note_sha256:
+        return None
+    return EARLIER_NOTE_FLAG
 
 
 def diff_html(before: str, after: str) -> str:

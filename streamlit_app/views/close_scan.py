@@ -9,6 +9,10 @@
 # box, a Reviewer's note section takes the reviewer's context, under the name
 # in the Sign-off section (the rule in src/review_note.py). The note is part
 # of what is signed, never clears a flag, and is read only once signed.
+#
+# Step 11c: only Run AI triage makes a new result. A threshold move makes the
+# triage stale (the same accounts flagged) or hides it (another flagged set)
+# until the thresholds come back; its note, drafts and attempts stay with it.
 # =============================================================================
 
 import hashlib
@@ -53,7 +57,7 @@ from src.step1_data_loader import load_close, load_history
 from src.step2_detection_engine import detect_anomalies
 from src.step3_triage_agent import (
     TRIAGE_NOT_IN_FORM_CODE, TriageNotInForm, build_prompt, call_claude,
-    parse_triage_json, strip_json_block, triage_in_form,
+    parse_triage_json, strip_json_block, triage_in_form, triage_reply,
 )
 from src.step4_output_writer import (
     build_pdf_bytes, build_csv_bytes, file_sha256, format_money,
@@ -521,15 +525,17 @@ _NAME_KEPT_KEY = "cs_reviewer_kept"
 _SIGN_KEY = "cs_sign"
 _SIGN_FOR_KEY = "cs_sign_for"
 _REFUSAL_KEY = "cs_signoff_refusal"
-# The reviewer's note that stands (a Note) and the result it was written
-# for, the note box, and the last refusal (Step 11)
+# The reviewer's note that stands (a Note) and the run it was written for,
+# the note box, and the last refusal (Step 11). Step 11c: the note belongs
+# to the run, not to the thresholds; at other thresholds the result is
+# stale, and the note stays
 _NOTE_KEY = "cs_note"
 _NOTE_FOR_KEY = "cs_note_for"
 _NOTE_TEXT_KEY = "cs_note_text"
 _NOTE_TEXT_FOR_KEY = "cs_note_text_for"
 _NOTE_REFUSAL_KEY = "cs_note_refusal"
-# Its drafts (Step 11): every draft of the result, the first included, as
-# lib/redraft.py builds them; the result they are for; each draft's
+# Its drafts (Step 11): every draft of the run, the first included, as
+# lib/redraft.py builds them; the run they are for (Step 11c); each draft's
 # narrative, triage entries and matched cards, by its n; and the last
 # redraft's failure code, shown once
 _DRAFTS_KEY = "cs_drafts"
@@ -596,11 +602,13 @@ def _keep_name():
     st.session_state[_NAME_KEPT_KEY] = st.session_state.get(_REVIEWER_KEY, "")
 
 
-def _standing_drafts(state, result):
-    """The drafts of the result on screen: for a new result, one, the run's
-    narrative and triage. Run before the triage is drawn."""
+def _standing_drafts(state):
+    """The drafts of the run on screen: for a new run, one, its narrative
+    and triage. They belong to the run (Step 11c): thresholds moved away and
+    back leave them, and their attempts, as they were. Run before the triage
+    is drawn."""
     ss = st.session_state
-    if ss.get(_DRAFTS_FOR_KEY) != result:
+    if ss.get(_DRAFTS_FOR_KEY) != state["run"]:
         ss[_DRAFTS_KEY] = [redraft.first_draft(
             state["signed_text"], figures.flag_records(state["figure_flags"]),
             system=state.get("system_prompt", ""), user=state.get("user_prompt", ""),
@@ -610,20 +618,32 @@ def _standing_drafts(state, result):
         ss[_PARTS_KEY] = {1: {"narrative": state["narrative"],
                               "triage": state.get("triage_json"),
                               "matched": state["matched"]}}
-        ss[_DRAFTS_FOR_KEY] = result
+        ss[_DRAFTS_FOR_KEY] = state["run"]
     return ss[_DRAFTS_KEY]
+
+
+def _note_for(run):
+    """The note that stands for this run, or None, read only (Step 11c)."""
+    ss = st.session_state
+    return ss.get(_NOTE_KEY) if ss.get(_NOTE_FOR_KEY) == run else None
 
 
 def _shown(state):
     """The triage as shown, printed and signed: the current draft's
     narrative, triage entries, flags and text (the first draft's, until a
-    redraft is used)."""
+    redraft is used). Step 11c: the flags add the earlier-note flag when the
+    note the text was redrafted with has been replaced, and the tokens are
+    every call's, each redraft attempt's added to the run's, failures
+    included."""
     ss = st.session_state
-    current = redraft.current(ss[_DRAFTS_KEY])
+    drafts = ss[_DRAFTS_KEY]
+    current = redraft.current(drafts)
     parts = ss[_PARTS_KEY][current["n"]]
+    more_in, more_out = redraft.redraft_tokens(drafts)
     return dict(state, narrative=parts["narrative"], matched=parts["matched"],
-                figure_flags=redraft.flags_of(current), signed_text=current["text"],
-                draft_n=current["n"])
+                figure_flags=redraft.flags_shown(current, _note_for(state["run"])),
+                signed_text=current["text"], draft_n=current["n"],
+                tok_in=state["tok_in"] + more_in, tok_out=state["tok_out"] + more_out)
 
 
 def _same_accounts(before, after):
@@ -639,8 +659,10 @@ def _same_accounts(before, after):
 
 def _redraft(state, note, client, run_figures, flagged):
     """One redraft of the current narrative and triage with the note (Step
-    11), in one call, never retried. The model is given the text the
-    reviewer would sign now (triage_text). The reply must keep the JSON form
+    11), in one call, never retried. The model is given the triage the
+    reviewer would sign now, in the reply form the app reads (triage_reply,
+    Step 11c): the narrative, then the fenced json block. The reply must keep
+    the JSON form
     and the same accounts in the same order, else it is triage_not_in_form;
     a redraft that keeps them is checked against the run's own figures, as
     the first was. Returns the failure code, or None."""
@@ -650,7 +672,7 @@ def _redraft(state, note, client, run_figures, flagged):
     parent_parts = ss[_PARTS_KEY][parent["n"]]
     system, user, reply, seconds = redraft.ask(
         client, state.get("system_prompt", ""), state.get("user_prompt", ""),
-        parent["text"], note)
+        triage_reply(parent_parts["narrative"], parent_parts["triage"]), note)
     text = figure_check = outcome = None
     if reply.ok:
         narrative = strip_json_block(reply.text)
@@ -685,7 +707,7 @@ def _press_redraft(result, redraw):
     ss = st.session_state
     state, client, run_figures, flagged, _missing, stale = redraw
     drafts = ss[_DRAFTS_KEY]
-    note = ss.get(_NOTE_KEY) if ss.get(_NOTE_FOR_KEY) == result else None
+    note = _note_for(state["run"])
     signed = _SIGNED_OFF_KEY in ss and ss.get(_SIGNED_FOR_KEY) == result
     why = redraft.refusal(signed=signed, note=note, drafts=drafts, stale=stale)
     if why is None and redraft.waiting(drafts) is not None:
@@ -707,10 +729,12 @@ def _choose(run, n, use):
     keep_drafts(run, redraft.records(drafts))
 
 
-def _render_waiting(run, missing):
+def _render_waiting(run, missing, note):
     """The redraft waiting for the reviewer's choice, as Redraft N (its
     attempt): its narrative and triage, its changes from the current text,
-    its own box, and Use the redraft or Keep the current text."""
+    its own box, and Use the redraft or Keep the current text. note is the
+    note that stands: the box adds the earlier-note flag once the note the
+    redraft was asked with is replaced (Step 11c)."""
     ss = st.session_state
     drafts = ss[_DRAFTS_KEY]
     entry = redraft.waiting(drafts)
@@ -728,7 +752,7 @@ def _render_waiting(run, missing):
     st.markdown("<div class='sc-redraft-diff'>{}</div>".format(
         diff_html(redraft.current(drafts)["text"], entry["text"]).replace("$", "&#36;")),
         unsafe_allow_html=True)
-    st.markdown(figure_box_html(redraft.flags_of(entry)), unsafe_allow_html=True)
+    st.markdown(figure_box_html(redraft.flags_shown(entry, note)), unsafe_allow_html=True)
     use, keep = st.columns(2)
     use.button(redraft.USE, key="cs_use_redraft", type="primary", on_click=_choose,
                args=(run, entry["n"], True))
@@ -761,20 +785,21 @@ def _sign_off(run, result, outstanding, links, note):
         signed_draft=redraft.current(drafts)["n"] if drafts else 1))
 
 
-def _standing_note(result):
-    """The note that stands for this result, or None. A note written for
-    another result stays on its own run's audit row: this is a new DRAFT
-    with no note. The note box is cleared whenever the result it was
-    written for changes (Step 11)."""
+def _standing_note(run):
+    """The note that stands for this run, or None. A note written for
+    another run stays on its own audit row: a new run is a new DRAFT with
+    no note. The note box is cleared whenever the run changes (Step 11).
+    Step 11c: the note belongs to the run, so thresholds moved away and
+    back leave it as it was."""
     ss = st.session_state
     note = ss.get(_NOTE_KEY)
-    if note is not None and ss.get(_NOTE_FOR_KEY) != result:
+    if note is not None and ss.get(_NOTE_FOR_KEY) != run:
         del ss[_NOTE_KEY]
         del ss[_NOTE_FOR_KEY]
         note = None
-    if ss.get(_NOTE_TEXT_FOR_KEY) != result:
+    if ss.get(_NOTE_TEXT_FOR_KEY) != run:
         ss[_NOTE_TEXT_KEY] = ""
-        ss[_NOTE_TEXT_FOR_KEY] = result
+        ss[_NOTE_TEXT_FOR_KEY] = run
     return note
 
 
@@ -783,7 +808,9 @@ def _add_note(run, result):
     decides; the page keeps the note and the result it was written for, and
     puts it on the run's row in the session audit. A note added again
     replaces the one before, which the row keeps in notes_replaced. The
-    flags, the box and what signing acknowledges do not change."""
+    flags, the box and what signing acknowledges do not change, but for the
+    earlier-note flag on a redraft asked with the note replaced (Step
+    11c)."""
     ss = st.session_state
     note, refusal = add_note(
         ss.get(_REVIEWER_KEY), ss.get(_NOTE_TEXT_KEY),
@@ -791,9 +818,9 @@ def _add_note(run, result):
     if refusal:
         ss[_NOTE_REFUSAL_KEY] = refusal
         return
-    replaced = ss.get(_NOTE_KEY) if ss.get(_NOTE_FOR_KEY) == result else None
+    replaced = _note_for(run)
     ss[_NOTE_KEY] = note
-    ss[_NOTE_FOR_KEY] = result
+    ss[_NOTE_FOR_KEY] = run
     keep_note(run, note.record(), None if replaced is None else replaced.record())
 
 
@@ -806,7 +833,7 @@ def _render_note(run, result, signed, redraw=None):
     stands. redraw is (state, client, the run's figures, the flagged
     accounts, missing, stale) for the redraft."""
     ss = st.session_state
-    note = _standing_note(result)
+    note = _standing_note(run)
     refusal = ss.pop(_NOTE_REFUSAL_KEY, None)
     failed = ss.pop(_REDRAFT_FAILED_KEY, None)
     refused = ss.pop(_REDRAFT_REFUSED_KEY, None)
@@ -840,7 +867,7 @@ def _render_note(run, result, signed, redraw=None):
     if failed:
         st.warning(model_failure_message(failed))
     if redraw is not None:
-        _render_waiting(run, redraw[4])
+        _render_waiting(run, redraw[4], note)
     return note
 
 
@@ -935,17 +962,18 @@ with tab_live:
 
     fingerprint = triage_fingerprint(flagged)
 
-    # Stale check: clear saved triage if thresholds changed since it ran.
-    _stale_cleared = False
-    if "triage_state" in st.session_state:
-        if st.session_state["triage_state"]["fingerprint"] != fingerprint:
-            del st.session_state["triage_state"]
-            _stale_cleared = True
+    # A triage whose flagged set is not the one on screen is not drawn: no
+    # triage is ever shown beside accounts it was not run on. Step 11c: it is
+    # kept, with its note, drafts and attempts, and drawn again once the
+    # flagged set is its own; the sign-off resets while it is hidden. Run AI
+    # triage at another set is a new result, which replaces it, so the sets
+    # are compared after the button. The line saying so keeps its place,
+    # above the button.
+    def _other_set():
+        return ("triage_state" in st.session_state
+                and st.session_state["triage_state"]["fingerprint"] != fingerprint)
 
-    if _stale_cleared:
-        st.info(
-            "The flagged set changed. Run AI triage again to interpret "
-            "the current accounts.")
+    _set_changed_line = st.empty()
 
     if n_flagged == 0:
         st.info(
@@ -1028,18 +1056,21 @@ with tab_live:
                         "seconds": _seconds,
                     }
 
-        if "triage_state" in st.session_state:
+        if "triage_state" in st.session_state and not _other_set():
             first = st.session_state["triage_state"]
             # The sign-off that stands for this result, decided before the
             # PDF is built. The triage on screen always matches the flags on
-            # screen (a changed flagged set clears it above); it is stale
-            # when the thresholds are no longer those it was run at.
+            # screen (one run on another flagged set is not drawn, above);
+            # it is stale when the thresholds are no longer those it was run
+            # at.
             _thresholds = _thresholds_key(eff_at, eff_gt, eff_zc, eff_nz)
             _result = _result_fingerprint(first, flagged, _thresholds)
             _signed = _standing_signoff(_result)
             _stale = first["thresholds"] != _thresholds
-            # Step 11: the drafts; the triage on screen is the current one
-            _standing_drafts(first, _result)
+            # Step 11: the drafts; the triage on screen is the current one.
+            # Step 11c: they and the note belong to the run, so at other
+            # thresholds they stay, and the result is stale
+            _standing_drafts(first)
             state = _shown(first)
 
             _summary = ""
@@ -1060,7 +1091,8 @@ with tab_live:
                 _render_narrative(_actions)
             st.markdown(figure_box_html(state["figure_flags"]),
                         unsafe_allow_html=True)
-            # Costed at the rates of the model that served it (Step 9a)
+            # Costed at the rates of the model that served it (Step 9a);
+            # every call's tokens, each redraft attempt's added (Step 11c)
             st.caption(format_cost(state["tok_in"], state["tok_out"],
                                    model=state["model"]))
 
@@ -1113,6 +1145,12 @@ with tab_live:
                             pdf_error=_dl_pdf_error,
                             pdf_name="close_review_{}.pdf".format(_dl_ts),
                             flags=state["figure_flags"], links=_links, note=_note)
+
+    if _other_set():
+        _standing_signoff(None)
+        _set_changed_line.info(
+            "The flagged set changed. Run AI triage again to interpret "
+            "the current accounts.")
 
 with tab_example:
     if fingerprint == example["fingerprint"]:
@@ -1183,7 +1221,11 @@ if audit_runs:
             st.caption("`{}`  `{}`".format(
                 record["close_hash"][:30] + "...",
                 record["history_hash"][:30] + "..."))
-            st.caption(format_cost(record["tokens_in"], record["tokens_out"],
+            # Every call's tokens, the redrafts' added (Step 11c); the row's
+            # own token fields stay the first call's
+            _more_in, _more_out = redraft.redraft_tokens(record.get("drafts") or [])
+            st.caption(format_cost(record["tokens_in"] + _more_in,
+                                   record["tokens_out"] + _more_out,
                                    model=record.get("model")))
             if record["requires_review"]:
                 st.caption("Requires human review: **yes**")

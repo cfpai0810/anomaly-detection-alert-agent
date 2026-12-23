@@ -6,17 +6,20 @@ blocks), the entries of the drafts and their fields, the choice, the
 refusals in their order, the limit, failures, the attribution flag as one
 more flag, and the drafts the PDF lists as not signed. No test reaches the
 network: a fake client plays the model.
+
+Step 11c: the earlier-note flag among the flags shown, and the redrafts'
+tokens, each read through the module so that each test stands alone.
 """
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from config import EFFORT, MODEL
-from src import lineage
+from src import lineage, review_note
 from src.checks import Flag
 from src.review_note import (
     ATTRIBUTION_FLAG, MAX_REDRAFTS, NOTE_SIGNED_REFUSAL, REDRAFT_LIMIT_REFUSAL,
@@ -255,6 +258,63 @@ class TestTheEarlierDrafts:
         kept = redraft.records(drafts)
         redraft.choose(drafts, 2, True)
         assert kept[1]["chosen"] is None and drafts[1]["chosen"] is True
+
+
+class TestTheFlagsShown:
+    """Step 11c: the earlier-note flag, with the current text or a redraft
+    waiting, once the note it was redrafted with is replaced."""
+    OTHER = Note("A. Reviewer", "Disregard: the build was not approved.", AT)
+
+    def _earlier_note(self):
+        return Flag(redraft.EARLIER_NOTE, "", None, review_note.EARLIER_NOTE_FLAG)
+
+    def test_a_used_redraft_after_its_note_is_replaced(self):
+        drafts = _asked()
+        redraft.choose(drafts, 2, True)
+        entry = redraft.current(drafts)
+        assert redraft.flags_shown(entry, self.OTHER) == [Flag(**FLAG), self._earlier_note()]
+
+    def test_a_waiting_redraft_after_its_note_is_replaced(self):
+        entry = redraft.waiting(_asked("No phrase here."))
+        assert redraft.flags_shown(entry, self.OTHER) == [
+            Flag(**FLAG), Flag(redraft.ATTRIBUTION, "", None, ATTRIBUTION_FLAG),
+            self._earlier_note()]
+        assert redraft.EARLIER_NOTE == "earlier_note"
+
+    def test_none_while_its_note_stands_or_is_put_back(self):
+        entry = _asked()[-1]
+        back = Note("B. Reviewer", NOTE.text, AT + timedelta(hours=1))
+        assert redraft.flags_shown(entry, NOTE) == redraft.flags_of(entry) == [Flag(**FLAG)]
+        assert redraft.flags_shown(entry, back) == [Flag(**FLAG)]
+
+    def test_never_for_the_first_draft(self):
+        for note in (NOTE, self.OTHER, None):
+            assert redraft.flags_shown(_first(), note) == []
+
+
+class TestTheRedraftTokens:
+    """Step 11c: every redraft attempt's tokens, failures included, to add to
+    the result's own."""
+
+    def test_none_without_a_redraft(self):
+        assert redraft.redraft_tokens([_first()]) == (0, 0)
+
+    def test_every_attempt_used_kept_or_failed_but_not_the_first(self):
+        drafts = _asked()
+        redraft.choose(drafts, 2, True)
+        _asked("A wording kept out.", drafts)
+        redraft.choose(drafts, 3, False)
+        failed = SimpleNamespace(ok=False, code="reply_cut_off", model=MODEL,
+                                 served_by="served-model", input_tokens=1500,
+                                 output_tokens=8000)
+        drafts.append(redraft.redraft_entry(drafts, parent_text=ATTRIBUTED, note=NOTE,
+                                            system="s", user="u", result=failed,
+                                            seconds=30.0))
+        assert redraft.redraft_tokens(drafts) == (1200 + 1200 + 1500, 340 + 340 + 8000)
+
+    def test_a_count_not_reported_adds_nothing(self):
+        drafts = [_first(), {"kind": "redraft", "input_tokens": None, "output_tokens": None}]
+        assert redraft.redraft_tokens(drafts) == (0, 0)
 
 
 class TestTheModule:

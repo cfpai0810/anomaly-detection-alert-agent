@@ -7,6 +7,8 @@
 #                            place that calls the model, and return its result
 #   - parse_triage_json():   extract structured triage data from the response
 #   - strip_json_block():    remove the JSON block so the narrative is clean
+#   - triage_reply():        a triage in the reply form the two above read
+#                            (Step 11c), as a redraft gives the model its draft
 #
 # Step 10a: the system prompt gains the rule against new arithmetic, and each
 # benchmark line gives the benchmark's own value before its variance, so the
@@ -220,6 +222,19 @@ def parse_triage_json(response_text):
 def strip_json_block(response_text):
     """Remove the fenced json block so the narrative is clean for text/PDF."""
     return re.sub(r'```json\s*.*?\s*```', '', response_text, flags=re.DOTALL).strip()
+
+
+def triage_reply(narrative, triage_json):
+    """A triage in the reply form the app reads (Step 11c), as a redraft's
+    draft goes to the model: the narrative, then the entries in a fenced
+    json block as {"triage": [...]}, the form the prompt asks for.
+    strip_json_block gives back the narrative and parse_triage_json the
+    entries. With no entries (None) it is the narrative alone, as a reply
+    with no JSON block reads."""
+    if triage_json is None:
+        return narrative or ""
+    return "{}\n\n```json\n{}\n```".format(narrative or "", json.dumps(
+        {"triage": list(triage_json)}, indent=2, ensure_ascii=False))
 
 
 def call_claude(system_prompt, user_prompt, client=None):
