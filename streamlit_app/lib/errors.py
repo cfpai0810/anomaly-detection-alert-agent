@@ -33,6 +33,10 @@ MODEL_FAILURE_MESSAGES = {
                      "Try again.",
     "reply_cut_off": "The model's reply was cut off before it finished, so nothing it "
                      "wrote is shown. Try again.",
+    # Step 11: a redraft whose triage is not in the expected form, or not for
+    # the same accounts in the same order
+    "triage_not_in_form": "The redraft did not keep the triage's form and its accounts "
+                          "in order, so it is not offered and the current text stands.",
 }
 KEY_LOOKS_COMPLETE = "Key looks complete. It is checked when you first run the model."
 

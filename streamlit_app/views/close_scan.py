@@ -15,6 +15,7 @@ import hashlib
 import html
 import json
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,8 +40,11 @@ from streamlit_app.lib.triage_helpers import (
     sort_by_priority, escape_text, flag_reasons, outstanding_lines,
 )
 from streamlit_app.lib.cost import format_cost
-from streamlit_app.lib.errors import friendly_message
-from streamlit_app.lib.audit import record_run, get_runs, sign_run, keep_note
+from streamlit_app.lib.errors import friendly_message, model_failure_message
+from streamlit_app.lib.audit import (
+    record_run, get_runs, sign_run, keep_note, keep_drafts,
+)
+from streamlit_app.lib import redraft
 from streamlit_app.lib.example import load_example
 from streamlit_app.lib.figure_box import figure_box_html
 from streamlit_app.lib.note_box import note_html
@@ -48,7 +52,8 @@ from src import figures, lineage
 from src.step1_data_loader import load_close, load_history
 from src.step2_detection_engine import detect_anomalies
 from src.step3_triage_agent import (
-    build_prompt, call_claude, parse_triage_json, strip_json_block,
+    TRIAGE_NOT_IN_FORM_CODE, TriageNotInForm, build_prompt, call_claude,
+    parse_triage_json, strip_json_block, triage_in_form,
 )
 from src.step4_output_writer import (
     build_pdf_bytes, build_csv_bytes, file_sha256, format_money,
@@ -59,10 +64,11 @@ from src.signoff import (
     SignOff, pdf_status_line, sign_off,
 )
 from src.review_note import (
-    NOTE_HEADING, NOTE_LIMIT, NOTE_MEANS, NOTE_SIGNED_REFUSAL, add_note,
+    CHOOSE_FIRST, NOTE_HEADING, NOTE_LIMIT, NOTE_MEANS, NOTE_SIGNED_REFUSAL,
+    add_note, diff_html,
 )
 from config import (
-    CLOSE_FILE, HISTORY_FILE,
+    MODEL, CLOSE_FILE, HISTORY_FILE,
     DEFAULT_ENTITY, CLOSE_PERIOD,
     CURRENCY_SYMBOL, BENCHMARKS,
     ACCOUNT_THRESHOLDS,
@@ -522,6 +528,19 @@ _NOTE_FOR_KEY = "cs_note_for"
 _NOTE_TEXT_KEY = "cs_note_text"
 _NOTE_TEXT_FOR_KEY = "cs_note_text_for"
 _NOTE_REFUSAL_KEY = "cs_note_refusal"
+# Its drafts (Step 11): every draft of the result, the first included, as
+# lib/redraft.py builds them; the result they are for; each draft's
+# narrative, triage entries and matched cards, by its n; and the last
+# redraft's failure code, shown once
+_DRAFTS_KEY = "cs_drafts"
+_DRAFTS_FOR_KEY = "cs_drafts_for"
+_PARTS_KEY = "cs_draft_parts"
+_REDRAFT_FAILED_KEY = "cs_redraft_failed"
+_REDRAFT_REFUSED_KEY = "cs_redraft_refused"   # why a press was refused, shown once
+# Under Redraft with this note, with no key in the sidebar
+NO_KEY_FOR_REDRAFT = "Paste your API key in the sidebar to ask for a redraft."
+DIFF_CAPTION = ("The changes from the current text: removed words are struck "
+                "through, added words are underlined.")
 
 _SIGN_MEANS = ("Signing says you have read the result against the figures "
                "above. The figures come from Python. The figure check flags "
@@ -577,6 +596,146 @@ def _keep_name():
     st.session_state[_NAME_KEPT_KEY] = st.session_state.get(_REVIEWER_KEY, "")
 
 
+def _standing_drafts(state, result):
+    """The drafts of the result on screen: for a new result, one, the run's
+    narrative and triage. Run before the triage is drawn."""
+    ss = st.session_state
+    if ss.get(_DRAFTS_FOR_KEY) != result:
+        ss[_DRAFTS_KEY] = [redraft.first_draft(
+            state["signed_text"], figures.flag_records(state["figure_flags"]),
+            system=state.get("system_prompt", ""), user=state.get("user_prompt", ""),
+            model_asked=MODEL, model_served=state["model"],
+            input_tokens=state["tok_in"], output_tokens=state["tok_out"],
+            seconds=state.get("seconds"))]
+        ss[_PARTS_KEY] = {1: {"narrative": state["narrative"],
+                              "triage": state.get("triage_json"),
+                              "matched": state["matched"]}}
+        ss[_DRAFTS_FOR_KEY] = result
+    return ss[_DRAFTS_KEY]
+
+
+def _shown(state):
+    """The triage as shown, printed and signed: the current draft's
+    narrative, triage entries, flags and text (the first draft's, until a
+    redraft is used)."""
+    ss = st.session_state
+    current = redraft.current(ss[_DRAFTS_KEY])
+    parts = ss[_PARTS_KEY][current["n"]]
+    return dict(state, narrative=parts["narrative"], matched=parts["matched"],
+                figure_flags=redraft.flags_of(current), signed_text=current["text"],
+                draft_n=current["n"])
+
+
+def _same_accounts(before, after):
+    """A redraft's triage keeps the form (triage_in_form): no JSON block if
+    the draft had none, else a list of objects for the same accounts in the
+    same order."""
+    if before is None or after is None:
+        return before is None and after is None
+    return triage_in_form(after) and (
+        [entry.get("account") for entry in before]
+        == [entry.get("account") for entry in after])
+
+
+def _redraft(state, note, client, run_figures, flagged):
+    """One redraft of the current narrative and triage with the note (Step
+    11), in one call, never retried. The model is given the text the
+    reviewer would sign now (triage_text). The reply must keep the JSON form
+    and the same accounts in the same order, else it is triage_not_in_form;
+    a redraft that keeps them is checked against the run's own figures, as
+    the first was. Returns the failure code, or None."""
+    ss = st.session_state
+    drafts = ss[_DRAFTS_KEY]
+    parent = redraft.current(drafts)
+    parent_parts = ss[_PARTS_KEY][parent["n"]]
+    system, user, reply, seconds = redraft.ask(
+        client, state.get("system_prompt", ""), state.get("user_prompt", ""),
+        parent["text"], note)
+    text = figure_check = outcome = None
+    if reply.ok:
+        narrative = strip_json_block(reply.text)
+        try:
+            triage_json = parse_triage_json(reply.text)
+        except TriageNotInForm:
+            triage_json = None
+        if _same_accounts(parent_parts["triage"], triage_json):
+            text = triage_text(narrative, triage_json)
+            figure_check = figures.flag_records(
+                figures.check_triage(narrative, triage_json, run_figures))
+            matched, _ = match_triage_to_flagged(triage_json, flagged)
+        else:
+            outcome = TRIAGE_NOT_IN_FORM_CODE
+    entry = redraft.redraft_entry(
+        drafts, parent_text=parent["text"], note=note, system=system, user=user,
+        result=reply, seconds=seconds, text=text, figure_check=figure_check,
+        outcome=outcome)
+    drafts.append(entry)
+    if text is not None:
+        ss[_PARTS_KEY][entry["n"]] = {"narrative": narrative, "triage": triage_json,
+                                      "matched": matched}
+    keep_drafts(state["run"], redraft.records(drafts))
+    return None if text is not None else entry["outcome"]
+
+
+def _press_redraft(result, redraw):
+    """Redraft with this note (on_click). It runs before the page is drawn,
+    as Sign off does, so the boxes below it keep what was typed in them. The
+    rule decides first: a press on a refused button is refused, and nothing
+    is sent. Then one call, never retried."""
+    ss = st.session_state
+    state, client, run_figures, flagged, _missing, stale = redraw
+    drafts = ss[_DRAFTS_KEY]
+    note = ss.get(_NOTE_KEY) if ss.get(_NOTE_FOR_KEY) == result else None
+    signed = _SIGNED_OFF_KEY in ss and ss.get(_SIGNED_FOR_KEY) == result
+    why = redraft.refusal(signed=signed, note=note, drafts=drafts, stale=stale)
+    if why is None and redraft.waiting(drafts) is not None:
+        why = CHOOSE_FIRST
+    if why is None and client is None:
+        why = NO_KEY_FOR_REDRAFT
+    if why is not None:
+        ss[_REDRAFT_REFUSED_KEY] = why
+        return
+    with st.spinner("Asking the model for a redraft..."):
+        ss[_REDRAFT_FAILED_KEY] = _redraft(state, note, client, run_figures, flagged)
+
+
+def _choose(run, n, use):
+    """Use the redraft, or Keep the current text (on_click). The choice is
+    never undone; a further redraft can be asked for, up to the limit."""
+    drafts = st.session_state[_DRAFTS_KEY]
+    redraft.choose(drafts, n, use)
+    keep_drafts(run, redraft.records(drafts))
+
+
+def _render_waiting(run, missing):
+    """The redraft waiting for the reviewer's choice, as Redraft N (its
+    attempt): its narrative and triage, its changes from the current text,
+    its own box, and Use the redraft or Keep the current text."""
+    ss = st.session_state
+    drafts = ss[_DRAFTS_KEY]
+    entry = redraft.waiting(drafts)
+    if entry is None:
+        return
+    parts = ss[_PARTS_KEY][entry["n"]]
+    st.markdown("#### Redraft {}".format(entry["n"] - 1))
+    summary, actions = _split_narrative(parts["narrative"])
+    if summary:
+        _render_narrative(summary)
+    _render_triage_cards(parts["matched"], missing)
+    if actions:
+        _render_narrative(actions)
+    st.caption(DIFF_CAPTION)
+    st.markdown("<div class='sc-redraft-diff'>{}</div>".format(
+        diff_html(redraft.current(drafts)["text"], entry["text"]).replace("$", "&#36;")),
+        unsafe_allow_html=True)
+    st.markdown(figure_box_html(redraft.flags_of(entry)), unsafe_allow_html=True)
+    use, keep = st.columns(2)
+    use.button(redraft.USE, key="cs_use_redraft", type="primary", on_click=_choose,
+               args=(run, entry["n"], True))
+    keep.button(redraft.KEEP, key="cs_keep_text", on_click=_choose,
+                args=(run, entry["n"], False))
+
+
 def _sign_off(run, result, outstanding, links, note):
     """The Sign off button (on_click, as in Project 6). The rule decides; the
     page keeps the sign-off, the result it was signed for, and adds it to
@@ -584,6 +743,10 @@ def _sign_off(run, result, outstanding, links, note):
     acknowledged, the run's input files, the signed text's SHA-256; Step 11:
     the note's SHA-256) and the note that stands, or none."""
     ss = st.session_state
+    drafts = ss.get(_DRAFTS_KEY, [])
+    if drafts and redraft.waiting(drafts) is not None:
+        ss[_REFUSAL_KEY] = CHOOSE_FIRST
+        return
     signed, refusal = sign_off(ss.get(_REVIEWER_KEY), ss.get(_SIGN_KEY),
                                already_signed=_SIGNED_OFF_KEY in ss)
     if refusal:
@@ -591,8 +754,11 @@ def _sign_off(run, result, outstanding, links, note):
         return
     ss[_SIGNED_OFF_KEY] = signed
     ss[_SIGNED_FOR_KEY] = result
+    # Step 11: the drafts, the first included, and the draft signed
     sign_run(run, signed, outstanding, dict(
-        links, reviewer_note=None if note is None else note.record()))
+        links, reviewer_note=None if note is None else note.record(),
+        drafts=redraft.records(drafts),
+        signed_draft=redraft.current(drafts)["n"] if drafts else 1))
 
 
 def _standing_note(result):
@@ -631,14 +797,19 @@ def _add_note(run, result):
     keep_note(run, note.record(), None if replaced is None else replaced.record())
 
 
-def _render_note(run, result, signed):
+def _render_note(run, result, signed, redraw=None):
     """The Reviewer's note section for the live triage (Step 11), under the
     triage and its box: what a note is, the note that stands, then the box
-    to write one and Add note. The name is the Sign-off section's. Once
-    signed, the note is read only. Returns the note that stands."""
+    to write one, Add note, and Redraft with this note, with the redraft
+    waiting for the reviewer's choice under it. The name is the Sign-off
+    section's. Once signed, the note is read only. Returns the note that
+    stands. redraw is (state, client, the run's figures, the flagged
+    accounts, missing, stale) for the redraft."""
     ss = st.session_state
     note = _standing_note(result)
     refusal = ss.pop(_NOTE_REFUSAL_KEY, None)
+    failed = ss.pop(_REDRAFT_FAILED_KEY, None)
+    refused = ss.pop(_REDRAFT_REFUSED_KEY, None)
     st.markdown("#### " + NOTE_HEADING)
     st.markdown(NOTE_MEANS)
     if note is not None:
@@ -649,10 +820,27 @@ def _render_note(run, result, signed):
                           "below. Adding a note again replaces it.")
     st.button("Add note", key="cs_add_note", on_click=_add_note,
               args=(run, result), disabled=signed is not None)
+    # The redraft (Step 11): offered while no redraft waits for a choice
+    drafts = ss.get(_DRAFTS_KEY, [])
+    if redraw is not None and redraft.waiting(drafts) is None:
+        _state, client, _figures, _flagged, _missing, stale = redraw
+        why = redraft.refusal(signed=signed is not None, note=note, drafts=drafts,
+                              stale=stale)
+        if why is None and client is None:
+            why = NO_KEY_FOR_REDRAFT
+        st.button(redraft.BUTTON, key="cs_redraft", disabled=why is not None,
+                  on_click=_press_redraft, args=(result, redraw))
+        if why is not None and why != NOTE_SIGNED_REFUSAL:
+            st.caption(why)
     if signed is not None:
         st.caption(NOTE_SIGNED_REFUSAL)
-    if refusal:
-        st.warning(refusal)
+    for line in (refusal, refused):
+        if line:
+            st.warning(line)
+    if failed:
+        st.warning(model_failure_message(failed))
+    if redraw is not None:
+        _render_waiting(run, redraw[4])
     return note
 
 
@@ -706,12 +894,15 @@ def _render_signoff(run, result, signed, stale, outstanding, *, pdf,
     st.markdown(figure_box_html(flags), unsafe_allow_html=True)
     if _NAME_KEPT_KEY in ss:
         ss[_REVIEWER_KEY] = ss[_NAME_KEPT_KEY]
+    waiting = bool(ss.get(_DRAFTS_KEY)) and redraft.waiting(ss[_DRAFTS_KEY]) is not None
     st.text_input("Reviewer name", key=_REVIEWER_KEY, on_change=_keep_name)
     st.text_input(WORD_LABEL, key=_SIGN_KEY, help=WORD_HELP)
     st.button("Sign off", key="cs_signoff", type="primary", on_click=_sign_off,
-              args=(run, result, outstanding, links, note), disabled=stale)
+              args=(run, result, outstanding, links, note), disabled=stale or waiting)
     if stale:
         st.caption(STALE_CAPTION)
+    if waiting:
+        st.caption(CHOOSE_FIRST)
     st.caption(SCOPE_NOTE)
     if refusal:
         st.warning(refusal)
@@ -775,8 +966,10 @@ with tab_live:
                     # The one model call (src/model_call.py, Step 9a); a
                     # failure, a refusal, a reply cut off or one with no
                     # text raises ModelCallFailed with one plain line
+                    _started = time.monotonic()
                     reply = call_claude(system_prompt, user_prompt,
                                         client=client)
+                    _seconds = round(time.monotonic() - _started, 1)
                 except (RuntimeError, Exception) as exc:
                     st.error(friendly_message(exc))
                 else:
@@ -827,10 +1020,27 @@ with tab_live:
                         "run": len(get_runs()),
                         "thresholds": _thresholds_key(
                             eff_at, eff_gt, eff_zc, eff_nz),
+                        # The request, the triage entries and the seconds,
+                        # for the drafts and a redraft's request (Step 11)
+                        "system_prompt": system_prompt,
+                        "user_prompt": user_prompt,
+                        "triage_json": triage_json,
+                        "seconds": _seconds,
                     }
 
         if "triage_state" in st.session_state:
-            state = st.session_state["triage_state"]
+            first = st.session_state["triage_state"]
+            # The sign-off that stands for this result, decided before the
+            # PDF is built. The triage on screen always matches the flags on
+            # screen (a changed flagged set clears it above); it is stale
+            # when the thresholds are no longer those it was run at.
+            _thresholds = _thresholds_key(eff_at, eff_gt, eff_zc, eff_nz)
+            _result = _result_fingerprint(first, flagged, _thresholds)
+            _signed = _standing_signoff(_result)
+            _stale = first["thresholds"] != _thresholds
+            # Step 11: the drafts; the triage on screen is the current one
+            _standing_drafts(first, _result)
+            state = _shown(first)
 
             _summary = ""
             _actions = ""
@@ -854,16 +1064,15 @@ with tab_live:
             st.caption(format_cost(state["tok_in"], state["tok_out"],
                                    model=state["model"]))
 
-            # The sign-off that stands for this result, decided before the
-            # PDF is built. The triage on screen always matches the flags on
-            # screen (a changed flagged set clears it above); it is stale
-            # when the thresholds are no longer those it was run at.
-            _thresholds = _thresholds_key(eff_at, eff_gt, eff_zc, eff_nz)
-            _result = _result_fingerprint(state, flagged, _thresholds)
-            _signed = _standing_signoff(_result)
-            _stale = state["thresholds"] != _thresholds
-            # Step 11: the reviewer's note on this triage
-            _note = _render_note(state["run"], _result, _signed)
+            # Step 11: the reviewer's note on this triage, and the redraft,
+            # checked against this scan's figures
+            _run_figures = figures.build(
+                close_df, history, account_thresholds=eff_at,
+                global_threshold=eff_gt, z_cutoff=eff_zc, near_zero=eff_nz,
+                n_flagged=len(flagged))
+            _note = _render_note(state["run"], _result, _signed, redraw=(
+                first, client, _run_figures, flagged, state["missing"], _stale))
+            _earlier = redraft.earlier(st.session_state[_DRAFTS_KEY], state["draft_n"])
 
             _dl_triage = list(state["matched"].values())
             # In UTC, as the signed line is, whatever the server's own zone
@@ -878,7 +1087,8 @@ with tab_live:
                     effective_thresholds=(eff_at, eff_gt, eff_zc, eff_nz),
                     status_line=pdf_status_line(_signed),
                     model=state["model"], figure_flags=state["figure_flags"],
-                    input_files=state["input_files"], note=_note)
+                    input_files=state["input_files"], note=_note,
+                    earlier=_earlier)
             except Exception as exc:
                 _dl_pdf = None
                 _dl_pdf_error = friendly_message(exc)

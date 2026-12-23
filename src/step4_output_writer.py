@@ -34,7 +34,7 @@ from config import (
     CURRENCY_SYMBOL, CURRENCY_CODE,
 )
 from src import figures, hashing, lineage
-from src.review_note import NOTE_HEADING
+from src.review_note import EARLIER_HEADING, NOTE_HEADING
 from src.signoff import pdf_name
 
 # ── Page geometry and palette (same system as Projects 1 and 2) ───────────────
@@ -679,7 +679,8 @@ def _triage_narrative_section(triage_json, summary):
 
 def _build_pdf_story(triage_narrative, flagged, triage_json, tok_in, tok_out,
                      effective_thresholds=None, status_line=None, *,
-                     model=MODEL, figure_flags=None, input_files=None, note=None):
+                     model=MODEL, figure_flags=None, input_files=None, note=None,
+                     earlier=None):
     """Assemble the list of ReportLab flowables for the review PDF.
 
     status_line is the web page's sign-off status (pdf_status_line in
@@ -693,7 +694,10 @@ def _build_pdf_story(triage_narrative, flagged, triage_json, tok_in, tok_out,
 
     Step 11: note, when given, is the reviewer's note on the web page's live
     triage (src/review_note.py's Note), printed after the AI triage, in the
-    DRAFT and the FINAL PDF alike."""
+    DRAFT and the FINAL PDF alike. The narrative, triage and figure_flags
+    are then the draft the reviewer signs (or would sign now); earlier, when
+    it lists any, is every other draft (lib/redraft.py's earlier), printed
+    after the note under EARLIER_HEADING, each marked not signed."""
     now    = datetime.now(timezone.utc)
     ts_log = now.isoformat()
 
@@ -734,6 +738,25 @@ def _build_pdf_story(triage_narrative, flagged, triage_json, tok_in, tok_out,
         story.append(Spacer(1, 0.1 * cm))
         story.append(Paragraph(pdf_text(pdf_name(note.line)), S_NOTE_LINE))
         story.append(Spacer(1, 0.25 * cm))
+
+    # The drafts not signed (Step 11): each draft's label and "not signed",
+    # its text (the narrative, then the triage entries as the model wrote
+    # them), then its flags, or the line that says nothing was flagged
+    if earlier:
+        story.append(_section_header(pdf_text(EARLIER_HEADING.upper())))
+        story.append(Spacer(1, 0.2 * cm))
+        for item in earlier:
+            story.append(Paragraph("<b>{}</b>, {}".format(
+                pdf_text(item["label"]), pdf_text(item["status"])), S_BODY))
+            story.append(Spacer(1, 0.1 * cm))
+            for para in item["text"].split("\n\n"):
+                if para.strip():
+                    story.append(Paragraph(
+                        pdf_text(para.strip()).replace("\n", "<br/>"), S_NOTE_LINE))
+                    story.append(Spacer(1, 0.1 * cm))
+            for line in item["flags"] or [figures.NOTHING_TO_FLAG]:
+                story.append(Paragraph(pdf_text(line), S_NOTE_LINE))
+            story.append(Spacer(1, 0.25 * cm))
 
     # The figure check on the triage (Step 9b)
     if figure_flags is not None:
@@ -812,16 +835,18 @@ def write_pdf(triage_narrative, flagged, triage_json, tok_in, tok_out, *,
 
 def build_pdf_bytes(triage_narrative, flagged, triage_json, tok_in, tok_out,
                     effective_thresholds=None, status_line=None, *,
-                    model=MODEL, figure_flags=None, input_files=None, note=None):
+                    model=MODEL, figure_flags=None, input_files=None, note=None,
+                    earlier=None):
     """Build the review PDF in memory and return the bytes. The web page
     passes its sign-off status_line (DRAFT or FINAL); without one the PDF
     has no status line, as the CLI's. Step 9: model, figure_flags and
-    input_files as in _build_pdf_story; Step 11: and the reviewer's note."""
+    input_files as in _build_pdf_story; Step 11: and the reviewer's note,
+    and the drafts not signed (earlier)."""
     story = _build_pdf_story(triage_narrative, flagged, triage_json,
                              tok_in, tok_out, effective_thresholds,
                              status_line, model=model,
                              figure_flags=figure_flags, input_files=input_files,
-                             note=note)
+                             note=note, earlier=earlier)
     buf = io.BytesIO()
     doc = _build_pdf_doc(buf)
     doc.build(story)

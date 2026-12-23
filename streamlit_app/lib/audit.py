@@ -107,6 +107,17 @@ def sign_run(run, signed, acknowledged, links=None):
     return record
 
 
+def keep_drafts(run, drafts):
+    """Put the drafts of a triage on the row of run number `run` (Step 11),
+    as sign_run numbers the runs: every draft, the first included, in order,
+    as lib/redraft.py's records keep them."""
+    import streamlit as st
+    runs = st.session_state[AUDIT_KEY]
+    record = runs[len(runs) - run]
+    record["drafts"] = drafts
+    return record
+
+
 def keep_note(run, note_record, replaced_record=None):
     """Put the reviewer's note on the row of run number `run` (Step 11), as
     sign_run numbers the runs. note_record is Note.record() from

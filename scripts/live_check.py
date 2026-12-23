@@ -1,7 +1,7 @@
-"""The owner's live check (Step 9, section 7; Step 10d): the app's model
-path, once, on the sample, with the owner's own key.
+"""The owner's live check (Step 9, section 7; Step 10d; Step 11): the app's
+model path on the sample, with the owner's own key.
 
-    python scripts/live_check.py --expect-head <step10 head> --out <results.jsonl>
+    python scripts/live_check.py --expect-head <step11 head> --out <results.jsonl>
 
 It writes the June triage, as python main.py does, through
 src/model_call.py, the one function that makes the app's model calls. The
@@ -16,12 +16,21 @@ narrative and each triage entry as parsed; or null for a failure) and the
 seconds the call took, to one decimal place (Step 9g). A reply whose
 triage is not in form (as the command line stops on it, Step 10c) is
 written as a failure is: the code "triage_not_in_form", no flags and no
-text. It writes no key, no request id and
+text.
+
+Then (Step 11) it asks for one redraft of that triage, "redraft", with the
+note in REDRAFTS, as the page's Redraft with this note asks
+(streamlit_app/lib/redraft.py): the draft is the text the app signs
+(triage_text), and the redraft must keep the JSON form and the same accounts
+in the same order, else its code is triage_not_in_form. Its line also holds
+its note, its attribution flag (or null) and the SHA-256 of the draft it
+came from (parent_sha256). A first call that fails leaves no draft, so no
+redraft is asked for. It writes no key, no request id and
 no model text beyond what the app itself shows (a flag quotes the words it
 flags, as the app's box does). It writes nothing else, anywhere: no triage
 file, no PDF, no CSV and no audit line.
 
-Before anything is sent it checks that the clone is on branch step10, at
+Before anything is sent it checks that the clone is on branch step11, at
 the head given, with no change to a tracked file; and that --out is outside
 the clone. The key is read from ANTHROPIC_API_KEY only, and no .env file is
 read. The client is built
@@ -44,8 +53,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 API_URL = "https://api.anthropic.com"
-BRANCH = "step10"
+BRANCH = "step11"
 APP = "P3"
+# The redraft call (Step 11): its name and its note, exactly
+REDRAFTS = [
+    ("redraft", "The Marketing Spend jump is the June trade-show campaign the CMO "
+                "approved in May."),
+]
+NOTE_BY = "The owner (live check)"
 
 
 def _git(*args) -> str:
@@ -111,8 +126,60 @@ def _line(call, result, flags, input_files, text, seconds, code=None) -> dict:
     }
 
 
+def _same_accounts(before, after) -> bool:
+    """A redraft's triage keeps the form: no JSON block if the draft had
+    none, else a list of objects for the same accounts in the same order,
+    as the page asks."""
+    from src.step3_triage_agent import triage_in_form
+    if before is None or after is None:
+        return before is None and after is None
+    return triage_in_form(after) and (
+        [entry.get("account") for entry in before]
+        == [entry.get("account") for entry in after])
+
+
+def _redraft_lines(client, system_prompt, user_prompt, shown, run_figures,
+                   input_files) -> list[dict]:
+    """The redraft of the triage (Step 11), asked with its note as the page
+    asks, never retried. shown is the first triage as the app shows it."""
+    from datetime import datetime, timezone
+    from src import figures, lineage
+    from src.review_note import Note, attribution_flag
+    from src.step3_triage_agent import (
+        TRIAGE_NOT_IN_FORM_CODE, TriageNotInForm, parse_triage_json, strip_json_block,
+    )
+    from src.step4_output_writer import triage_text
+    from streamlit_app.lib import redraft
+    draft = triage_text(shown["narrative"], shown["triage"])
+    lines = []
+    for call, said in REDRAFTS:
+        note = Note(NOTE_BY, said, datetime.now(timezone.utc))
+        _, _, result, seconds = redraft.ask(client, system_prompt, user_prompt, draft,
+                                            note)
+        flags = text = code = attribution = None
+        if result.ok:
+            try:
+                triage = parse_triage_json(result.text)
+            except TriageNotInForm:
+                triage = None
+                code = TRIAGE_NOT_IN_FORM_CODE
+            if code is None and not _same_accounts(shown["triage"], triage):
+                code = TRIAGE_NOT_IN_FORM_CODE
+            if code is None:
+                text = {"narrative": strip_json_block(result.text), "triage": triage}
+                flags = figures.check_triage(text["narrative"], triage, run_figures)
+                attribution = attribution_flag(
+                    triage_text(text["narrative"], triage), note)
+        line = _line(call, result, flags, input_files, text, seconds, code)
+        line.update({"note": note.text, "attribution": attribution,
+                     "parent_sha256": lineage.text_sha256(draft)})
+        lines.append(line)
+    return lines
+
+
 def run(client, out: Path) -> list[dict]:
-    """The June triage, its line written to out. Returns the lines."""
+    """The June triage and its redraft, their lines written to out. Returns
+    the lines."""
     from config import CLOSE_FILE, CLOSE_PERIOD, DEFAULT_ENTITY, HISTORY_FILE
     from src import figures
     from src.model_call import call_model
@@ -148,10 +215,15 @@ def run(client, out: Path) -> list[dict]:
             figure_flags = figures.check_triage(
                 text["narrative"], text["triage"],
                 figures.build(close_df, history, n_flagged=len(flagged)))
-    line = _line("triage", result, figure_flags, input_files, text, seconds, code)
+    lines = [_line("triage", result, figure_flags, input_files, text, seconds, code)]
+    if text is not None:
+        lines += _redraft_lines(client, system_prompt, user_prompt, text,
+                                figures.build(close_df, history, n_flagged=len(flagged)),
+                                input_files)
     with open(out, "a", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(line) + "\n")
-    return [line]
+        for line in lines:
+            fh.write(json.dumps(line) + "\n")
+    return lines
 
 
 def main(argv=None) -> int:

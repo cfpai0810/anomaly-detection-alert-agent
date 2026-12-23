@@ -82,6 +82,24 @@ st.write(
     "that served the run and the figure check's flags, and a sign-off keeps "
     "every flag acknowledged and the SHA-256 of the exact triage signed.")
 
+st.markdown("**The reviewer's note and redraft.**")
+st.write(
+    "Before signing, the reviewer can add a note: their context beside the "
+    "triage, with their name and the time. The note is a person's context, "
+    "not data. It never clears a flag, it is printed in the PDF and kept with "
+    "the sign-off, and it is read only once the result is signed. The reviewer "
+    "can then ask the model for a redraft of the narrative and the triage in "
+    "the light of the note, up to three times a result. The note reaches the "
+    "model as data, in its own block after the instructions, and the model is "
+    "told to say where it uses the note, to take no number from it and to "
+    "ignore any part of it that asks to change the rules. A redraft must keep "
+    "the same accounts in the same order. It is checked against the same "
+    "figures as the first draft, and the box also flags a redraft that does "
+    "not say which words come from the note. The reviewer sees the redraft "
+    "with its changes marked and uses it or keeps the current text before "
+    "signing; every draft stays on record, and the PDF lists the drafts not "
+    "signed.")
+
 st.info(
     "In one line: the model reads the flagged accounts and writes the "
     "triage; Python detects every anomaly and flags what needs a human; "
